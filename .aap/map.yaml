@@ -1,0 +1,14 @@
+version: 2
+project: therma
+summary: Native macOS Apple Silicon menu-bar thermal/fan controller and lightweight system maintenance utility.
+nodes:
+  - path: Package.swift
+    role: SwiftPM manifest (macOS 14+, Swift 6.0)
+  - path: Sources/CThermaIO
+    role: C IOKit/SMC/NVMe SMART ABI wrappers (read-only in MVP probe)
+  - path: Sources/ThermaCore
+    role: Hardware readers (SMC fans/temps, thermal state, battery, NVMe SMART)
+  - path: Sources/therma-probe
+    role: Strictly read-only CLI probe for verifying hardware sensors on Apple Silicon
+  - path: docs/STATE.md
+    role: Current project state, verified hardware probe findings, and next steps
