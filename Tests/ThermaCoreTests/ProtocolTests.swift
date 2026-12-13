@@ -79,7 +79,7 @@ import Testing
         let path = tempSocket()
         let w = InMemorySMCWriter()
         let controller = FanController(writer: w, watchdogTimeout: 6)
-        let server = HelperServer(path: path, mode: 0o600, controller: controller)
+        let server = HelperServer(path: path, mode: 0o600, peerCheck: allowCurrentUser, controller: controller)
         try server.start()
         defer { server.stop() }
 
@@ -106,7 +106,7 @@ import Testing
     @Test func rawProtocolAndBadInput() throws {
         let path = tempSocket()
         let w = InMemorySMCWriter()
-        let server = HelperServer(path: path, controller: FanController(writer: w))
+        let server = HelperServer(path: path, peerCheck: allowCurrentUser, controller: FanController(writer: w))
         try server.start()
         defer { server.stop() }
         let out = rawRoundTrip(path: path, lines: [#"{"cmd":"ping"}"#, "garbage", #"{"cmd":"set","rpm":[1e9]}"#, #"{"cmd":"ping"}"#])
@@ -120,7 +120,7 @@ import Testing
 
     @Test func oversizedLineClosesConnection() throws {
         let path = tempSocket()
-        let server = HelperServer(path: path, controller: FanController(writer: InMemorySMCWriter()))
+        let server = HelperServer(path: path, peerCheck: allowCurrentUser, controller: FanController(writer: InMemorySMCWriter()))
         try server.start()
         defer { server.stop() }
         let out = rawRoundTrip(path: path, lines: [String(repeating: "a", count: 10_000)])
@@ -130,7 +130,7 @@ import Testing
     @Test func disconnectWhileForcedRestoresAuto() throws {
         let path = tempSocket()
         let w = InMemorySMCWriter()
-        let server = HelperServer(path: path, controller: FanController(writer: w))
+        let server = HelperServer(path: path, peerCheck: allowCurrentUser, controller: FanController(writer: w))
         try server.start()
         defer { server.stop() }
         let client = ThermaHelperClient(path: path)
@@ -145,7 +145,7 @@ import Testing
         let path = tempSocket()
         let w = InMemorySMCWriter()
         let server = HelperServer(
-            path: path, controller: FanController(writer: w, watchdogTimeout: 0.5), tickInterval: 0.05)
+            path: path, peerCheck: allowCurrentUser, controller: FanController(writer: w, watchdogTimeout: 0.5), tickInterval: 0.05)
         try server.start()
         defer { server.stop() }
         let client = ThermaHelperClient(path: path)
@@ -161,7 +161,7 @@ import Testing
         #expect(client.sendBlocking(.ping) == .failure(.notInstalled))
         #expect(client.status == .notInstalled)
 
-        let server1 = HelperServer(path: path, controller: FanController(writer: InMemorySMCWriter()))
+        let server1 = HelperServer(path: path, peerCheck: allowCurrentUser, controller: FanController(writer: InMemorySMCWriter()))
         try server1.start()
         #expect((try? client.sendBlocking(.ping).get().ok) == true)
         server1.stop()
@@ -169,7 +169,7 @@ import Testing
         #expect(client.sendBlocking(.ping) == .failure(.notInstalled))
         #expect(client.status == .notInstalled)
 
-        let server2 = HelperServer(path: path, controller: FanController(writer: InMemorySMCWriter()))
+        let server2 = HelperServer(path: path, peerCheck: allowCurrentUser, controller: FanController(writer: InMemorySMCWriter()))
         try server2.start()
         defer { server2.stop() }
         #expect((try? client.sendBlocking(.ping).get().ok) == true, "client reconnects after helper restart")

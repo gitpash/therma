@@ -28,6 +28,17 @@ public struct HelperResponse: Codable, Equatable, Sendable {
     public var applied: [Double]?
     public var fans: [HelperFanInfo]?
     public var version: Int?
+    /// Fan capability: "controllable" | "fanless" | "unsupported" (ping/status/set responses).
+    public var capability: String?
+    public var capabilityReason: String?
+    /// Informational probe facts (e.g. Ftst presence).
+    public var notes: [String]?
+    /// Helper build version string (`ThermaVersion.current`).
+    public var build: String?
+
+    public var fanCapability: FanCapability? {
+        capability.flatMap { FanCapability(wireName: $0, reason: capabilityReason) }
+    }
 
     public static func success(forced: Bool? = nil, applied: [Double]? = nil, fans: [HelperFanInfo]? = nil) -> HelperResponse {
         HelperResponse(ok: true, error: nil, forced: forced, applied: applied, fans: fans, version: HelperProtocol.version)
@@ -122,6 +133,9 @@ public final class FanController: @unchecked Sendable {
     private var lastMessage: TimeInterval
     private var lastTickFailureLog: TimeInterval?
     private var connections = 0
+    private var capabilityReport: FanCapabilityReport
+    private var lastProbe: TimeInterval
+    private let reprobeInterval: TimeInterval = 30
 
     public init(
         writer: SMCWriter,
@@ -134,7 +148,16 @@ public final class FanController: @unchecked Sendable {
         self.clock = clock
         self.log = log
         self.lastMessage = clock()
+        self.capabilityReport = FanCapabilityProbe.probe(writer)
+        self.lastProbe = clock()
+        if capabilityReport.capability != .controllable {
+            log("capability: \(capabilityReport.capability.humanDescription)")
+        }
+        for n in capabilityReport.notes { log("note: \(n)") }
     }
+
+    public var capability: FanCapability { lock.lock(); defer { lock.unlock() }; return capabilityReport.capability }
+    public var capabilityNotes: [String] { lock.lock(); defer { lock.unlock() }; return capabilityReport.notes }
 
     public var isForced: Bool { lock.lock(); defer { lock.unlock() }; return forced }
 
@@ -143,6 +166,19 @@ public final class FanController: @unchecked Sendable {
     public func handle(_ request: HelperRequest) -> HelperResponse {
         lock.lock(); defer { lock.unlock() }
         lastMessage = clock()  // any valid message is a heartbeat
+        if capabilityReport.capability != .controllable, clock() - lastProbe >= reprobeInterval {
+            capabilityReport = FanCapabilityProbe.probe(hw.inner)
+            lastProbe = clock()
+        }
+        var r = handleLocked(request)
+        r.capability = capabilityReport.capability.wireName
+        r.capabilityReason = capabilityReport.capability.reason
+        r.notes = capabilityReport.notes.isEmpty ? nil : capabilityReport.notes
+        r.build = ThermaVersion.current
+        return r
+    }
+
+    private func handleLocked(_ request: HelperRequest) -> HelperResponse {
         switch request.cmd {
         case "ping":
             return .success(forced: forced)
@@ -162,6 +198,13 @@ public final class FanController: @unchecked Sendable {
         if shuttingDown {
             return .failure("daemon is shutting down", forced: forced)
         }
+        switch capabilityReport.capability {
+        case .controllable: break
+        case .fanless:
+            return .failure("no controllable fans on this Mac (fanless)", forced: forced)
+        case .unsupported(let reason):
+            return .failure("fan control unsupported: \(reason)", forced: forced)
+        }
         let count: Int
         do { count = try hw.fanCount() } catch { return .failure("\(error)", forced: forced) }
         guard rpm.count == count || rpm.count == 1 else {
@@ -178,6 +221,14 @@ public final class FanController: @unchecked Sendable {
             for i in 0..<count {
                 try hw.setMode(fan: i, forced: true)
                 applied.append(try hw.setTarget(fan: i, rpm: rpm.count == 1 ? rpm[0] : rpm[i]))
+            }
+            // Read back the mode: if something (e.g. thermalmonitord) silently reverted it, say so and give up.
+            for i in 0..<count {
+                let md = try? hw.inner.readNumber(SMCWriteGuard.modeKey(i))
+                guard md == 1 else {
+                    throw SMCWriteError.hardware(
+                        "F\(i)Md reads back \(md.map { String(Int($0)) } ?? "nothing") after forcing; manual mode was overridden by the system")
+                }
             }
             return .success(forced: true, applied: applied)
         } catch {
@@ -218,8 +269,14 @@ public final class FanController: @unchecked Sendable {
 
     private func restoreAutoLocked(logErrors: Bool = true) -> Bool {
         var ok = true
-        let n = (try? hw.fanCount()) ?? 0
-        if n == 0 { ok = false }
+        let n: Int
+        do { n = try hw.rawFanCount() } catch { n = 0; ok = false }
+        if n == 0 && ok {
+            // Fanless: nothing to restore, and nothing may be left "forced".
+            forced = false
+            lastTickFailureLog = nil
+            return true
+        }
         for i in 0..<n {
             do { try hw.setMode(fan: i, forced: false) } catch {
                 if logErrors { log("restore auto failed for fan \(i): \(error)") }

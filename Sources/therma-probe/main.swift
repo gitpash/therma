@@ -16,6 +16,50 @@ func formatReading(_ r: SMCKeyReading?) -> String {
     return "\(valStr)  [type='\(r.dataType)', size=\(r.dataSize), hex=\(r.hexString)]"
 }
 
+// Flags: --report [--json] [--out FILE]  sanitized compatibility report (Markdown + JSON), --version
+let probeArgs = Array(CommandLine.arguments.dropFirst())
+if probeArgs.contains("--version") {
+    print("therma-probe \(ThermaVersion.current)")
+    exit(0)
+}
+if probeArgs.contains("-h") || probeArgs.contains("--help") {
+    print("""
+        usage: therma-probe [--report [--json] [--out FILE]] [--version]
+          (no flags)  full read-only dump of fan/sensor/battery/SMART keys (may include drive model and serial-like data)
+          --report    sanitized compatibility report for GitHub issues: Markdown + JSON, no serials/hostnames/usernames
+          --json      with --report: JSON only
+          --out FILE  with --report: write to FILE instead of stdout
+        """)
+    exit(0)
+}
+if probeArgs.contains("--report") {
+    var outPath: String?
+    if let i = probeArgs.firstIndex(of: "--out") {
+        guard i + 1 < probeArgs.count else {
+            fputs("therma-probe: --out requires a file path\n", stderr)
+            exit(64)
+        }
+        outPath = probeArgs[i + 1]
+    }
+    let smc: SMCClient
+    do { smc = try SMCClient() } catch {
+        fputs("therma-probe: cannot open AppleSMC: \(error)\n", stderr)
+        exit(1)
+    }
+    let report = CompatibilityReportBuilder.build(source: smc, env: .current())
+    let text = probeArgs.contains("--json") ? report.json() + "\n" : report.combined()
+    if let outPath {
+        do { try text.write(toFile: outPath, atomically: true, encoding: .utf8) } catch {
+            fputs("therma-probe: cannot write \(outPath): \(error)\n", stderr)
+            exit(1)
+        }
+        print("wrote \(outPath)")
+    } else {
+        print(text, terminator: "")
+    }
+    exit(0)
+}
+
 print("=== therma-probe (STRICTLY READ-ONLY) ===")
 print("Model:         \(SystemMaintenance.hardwareModel())")
 print("Thermal state: \(SystemMaintenance.thermalStateName())")

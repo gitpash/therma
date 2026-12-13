@@ -1,7 +1,7 @@
 # therma — State
 
-**Status:** M0, M1, M2, M3 + P0/P1/P2 hardening done and live-verified on `Mac14,9` M2 Pro (73 tests passing, 0 compiler warnings)
-**Updated:** 2026-12-12
+**Status:** v0.1 publish-ready — M0–M3 + P0/P1/P2 hardening + OSS release prep done and verified on `Mac14,9` M2 Pro (103 tests in 20 suites passing, 0 compiler warnings)
+**Updated:** 2026-12-13
 
 ## Verified Hardware Probe (`Mac14,9` M2 Pro, macOS 27.2 / Swift 6.4)
 
@@ -114,6 +114,18 @@ open build/Therma.app
   - Redesigned `ThermaApp` menu-bar label (`fan` / `fan.fill` SF Symbol + monospaced temp/RPM) and popover (`300 pt` compact width, native Light/Dark card styling, single-row header with helper status dot + thermal state capsule, conditional warning banner, 4 Control Center mode tiles with active trigger badge + conditional override/trigger status strip, compact telemetry card with 4pt fan progress bars + tooltips + 3 key CPU/GPU/SSD temp chips, 4 `@AppStorage`-persisted collapsible sections for Manual Control / All Sensors / App Triggers with human app names / System Health, and mini-switch Launch at login + Quit footer).
   - Refactored into separate SwiftUI `View` structs with narrow inputs per Apple's `swiftui-specialist` guidelines while preserving 100% of `ThermaModel` logic. Verified `swift test` (73/73) and `scripts/build-app.sh` with 0 warnings.
 
+## v0.1 Publish Readiness (2026-12-13)
+- **Reverse-DNS identifiers:** migrated to `io.github.gitpash.therma` (app bundle ID) and `io.github.gitpash.thermad` (LaunchDaemon label/plist/binary; log remains `/var/log/therma-thermad.log`). `install-helper.sh` and `uninstall-helper.sh` automatically bootout and remove legacy `local.therma.thermad` if present.
+- **Capability & safety:** `FanCapabilityProbe` (`.controllable` / `.fanless` / `.unsupported(reason)`), read-back verification in `FanController.setLocked`, `thermad --self-test` & `--version`, `therma-probe --report` sanitized compatibility report.
+- **App UX (`ThermaApp.swift`):**
+  - Fanless / unsupported Macs disable mode tiles & manual control and display a calm non-alarming capability notice (`No controllable fans` / `Unsupported: <reason>`).
+  - In-app `HelperInstaller` (`osascript … with administrator privileges`) wired to `Install helper…` / `Reinstall helper…` / `Uninstall helper…` in the warning banner and System Health section, with version-mismatch detection (`helperVersion != ThermaVersion.current`).
+  - Notify-only `UpdateChecker` (GitHub Releases API, 24 h rate limit, persisted opt-out toggle in System Health, unobtrusive `Update vX.Y.Z` link in footer opening GitHub in browser).
+- **Packaging (`scripts/build-app.sh`):** stamps `ThermaVersion.current` for the duration of the release build (restoring `Version.swift` on exit), bundles `thermad` + `install-helper.sh` + `uninstall-helper.sh` into `Therma.app/Contents/Resources/`, ad-hoc signs, and produces `build/Therma.app`, `build/Therma-${VERSION}-macos-arm64.zip` (+ `build/Therma.zip`), `build/therma-probe-${VERSION}-macos-arm64.tar.gz`, and `build/SHA256SUMS.txt`.
+- **OSS docs & CI:** `README.md`, `LICENSE` (MIT), `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `docs/COMPATIBILITY.md`, `docs/TESTING-ON-ANOTHER-MAC.md`, `.github/` templates & workflows.
+- **Verification:** `swift test` (103 tests / 20 suites, 0 warnings), `VERSION=0.1.0 scripts/build-app.sh` (0 warnings, `shasum -a 256 -c SHA256SUMS.txt` OK), `.build/debug/therma-probe --report` and `.build/debug/thermad --dry-run --version` OK.
+
 ### Open risks
-- Ad-hoc signed daemon in /Library/PrivilegedHelperTools: fine locally; no SMAppService/notarization.
-- UI layout not visually inspected by the agent (launch/no-crash only).
+- Ad-hoc signed app/daemon (no Developer ID notarization); Gatekeeper first-launch note documented in `README.md`.
+- Live hardware testing so far covers `Mac14,9` (M2 Pro, macOS 27.2.x); M3/M4 models remain untested until community reports arrive.
+- UI layout not visually inspected by the agent (compile + release build verified).

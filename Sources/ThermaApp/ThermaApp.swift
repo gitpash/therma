@@ -16,12 +16,29 @@ final class ThermaModel {
     var selectedProfile: ProfileID = .auto
     var launchAtLogin = false
     var launchAtLoginError: String?
+    var helperCapability: FanCapability?
+    var helperVersion: String?
+    var isHelperBusy = false
+    var helperActionMessage: String?
+    var availableUpdate: ReleaseInfo?
+    var checkForUpdates: Bool {
+        didSet {
+            updateChecker.isEnabled = checkForUpdates
+            if checkForUpdates {
+                checkForUpdatesIfDue()
+            } else {
+                availableUpdate = nil
+            }
+        }
+    }
 
     private var brain: ThermaBrain
     private let store = SettingsStore()
     private let monitor = Monitor()
     private let helper = ThermaHelperClient()
+    private let updateChecker = UpdateChecker()
     private var task: Task<Void, Never>?
+    private var updateTask: Task<Void, Never>?
     private var activity: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
 
@@ -30,7 +47,34 @@ final class ThermaModel {
         brain = ThermaBrain(settings: settings)
         selectedProfile = settings.profile
         triggerIDs = settings.triggerBundleIDs
+        checkForUpdates = updateChecker.isEnabled
         refreshLaunchAtLogin()
+    }
+
+    var helperVersionMismatch: Bool {
+        helperStatus == .connected
+            && helperVersion != nil
+            && helperVersion != ThermaVersion.current
+    }
+
+    var canControlFans: Bool {
+        guard helperStatus == .connected else { return false }
+        if let cap = helperCapability, cap != .controllable { return false }
+        return !snapshot.fans.isEmpty
+    }
+
+    var capabilityNotice: String? {
+        if let cap = helperCapability {
+            switch cap {
+            case .controllable: break
+            case .fanless: return "No controllable fans"
+            case .unsupported(let reason): return "Unsupported: \(reason)"
+            }
+        }
+        if snapshot.fans.isEmpty && snapshot.error == nil {
+            return "No controllable fans"
+        }
+        return nil
     }
 
     var hasActiveOverride: Bool { if case .override = effectiveMode { return true }; return false }
@@ -71,11 +115,14 @@ final class ThermaModel {
                 try? await Task.sleep(for: .seconds(2))
             }
         }
+        checkForUpdatesIfDue()
     }
 
     func stop() {
         task?.cancel()
         task = nil
+        updateTask?.cancel()
+        updateTask = nil
         if let a = activity {
             ProcessInfo.processInfo.endActivity(a)
             activity = nil
@@ -101,14 +148,26 @@ final class ThermaModel {
         let probe = await helper.send(.ping)
         helperStatus = helper.status
         var isUp = false
-        if case .success = probe { isUp = true }
+        if case .success(let resp) = probe {
+            isUp = true
+            helperCapability = resp.fanCapability
+            helperVersion = resp.build
+            if helperActionMessage != nil && !isHelperBusy {
+                helperActionMessage = nil
+            }
+        } else {
+            helperCapability = nil
+            helperVersion = nil
+        }
 
+        let controllableByHelper = helperCapability.map { $0 == .controllable } ?? true
+        let effectiveLimits = controllableByHelper ? limits : []
         let out = brain.step(ControlInput(
-            now: now, controlTemp: snap.controlTemp, fans: limits,
+            now: now, controlTemp: snap.controlTemp, fans: effectiveLimits,
             runningBundleIDs: running, helperReachable: isUp))
         effectiveMode = out.mode
         note = (!validLimits && !snap.fans.isEmpty) ? "invalid fan limits — auto" : out.note
-        guard let cmd = out.command else { return }
+        guard controllableByHelper, let cmd = out.command else { return }
         lastCommand = cmd
         let req: HelperRequest
         switch cmd {
@@ -199,6 +258,55 @@ final class ThermaModel {
         }
         refreshLaunchAtLogin()
     }
+
+    func runHelperAction(_ action: HelperInstallAction) {
+        guard !isHelperBusy else { return }
+        let resourcesDir = Bundle.main.resourcePath ?? ""
+        isHelperBusy = true
+        helperActionMessage = nil
+        Task { @MainActor [weak self] in
+            let outcome = await Task.detached(priority: .userInitiated) {
+                HelperInstaller.run(action, resourcesDir: resourcesDir)
+            }.value
+            guard let self else { return }
+            self.isHelperBusy = false
+            switch outcome {
+            case .success:
+                self.helperActionMessage = nil
+                if action == .uninstall {
+                    self.helper.disconnect()
+                    self.helperStatus = .notInstalled
+                    self.helperCapability = nil
+                    self.helperVersion = nil
+                } else {
+                    self.helper.disconnect()
+                    let probe = await self.helper.send(.ping)
+                    self.helperStatus = self.helper.status
+                    if case .success(let resp) = probe {
+                        self.helperCapability = resp.fanCapability
+                        self.helperVersion = resp.build
+                    }
+                }
+            case .cancelled:
+                break
+            case .failure(let msg):
+                self.helperActionMessage = msg
+            }
+        }
+    }
+
+    func checkForUpdatesIfDue() {
+        guard checkForUpdates, updateTask == nil else { return }
+        let checker = updateChecker
+        updateTask = Task { [weak self] in
+            let result = await checker.checkIfDue()
+            guard let self else { return }
+            self.updateTask = nil
+            if case .available(let release) = result {
+                self.availableUpdate = release
+            }
+        }
+    }
 }
 
 @main
@@ -258,7 +366,7 @@ struct PopoverView: View {
     @State private var timerMinutes: Int = 0
     @State private var newBundleID = ""
 
-    private var helperUsable: Bool { model.helperStatus == .connected }
+    private var canControlFans: Bool { model.canControlFans }
 
     private var manualExpandedBinding: Binding<Bool> {
         Binding(
@@ -301,12 +409,17 @@ struct PopoverView: View {
 
             WarningBannerView(
                 smcError: s.error,
-                helperStatus: model.helperStatus
+                helperStatus: model.helperStatus,
+                helperVersion: model.helperVersion,
+                helperVersionMismatch: model.helperVersionMismatch,
+                isHelperBusy: model.isHelperBusy,
+                helperActionMessage: model.helperActionMessage,
+                onInstallHelper: { model.runHelperAction(.install) }
             )
 
             ModeTilesView(
                 effectiveMode: model.effectiveMode,
-                helperUsable: helperUsable,
+                helperUsable: canControlFans,
                 onSelect: { model.select($0) }
             )
 
@@ -314,7 +427,8 @@ struct PopoverView: View {
                 effectiveMode: model.effectiveMode,
                 overrideExpiry: model.overrideExpiry,
                 note: model.note,
-                helperUsable: helperUsable,
+                capabilityNotice: model.capabilityNotice,
+                helperUsable: canControlFans,
                 onCancelOverride: { model.cancelOverride() }
             )
 
@@ -335,7 +449,7 @@ struct PopoverView: View {
                     ManualControlSection(
                         manualPercent: $manualPercent,
                         timerMinutes: $timerMinutes,
-                        helperUsable: helperUsable,
+                        helperUsable: canControlFans,
                         hasActiveOverride: model.hasActiveOverride,
                         onApply: {
                             model.setManual(
@@ -380,7 +494,16 @@ struct PopoverView: View {
                     summary: healthSummary,
                     isExpanded: $expandHealth
                 ) {
-                    SystemHealthSection(smart: s.smart, battery: s.battery)
+                    SystemHealthSection(
+                        smart: s.smart,
+                        battery: s.battery,
+                        helperStatus: model.helperStatus,
+                        helperVersion: model.helperVersion,
+                        isHelperBusy: model.isHelperBusy,
+                        checkForUpdates: $model.checkForUpdates,
+                        onInstallHelper: { model.runHelperAction(.install) },
+                        onUninstallHelper: { model.runHelperAction(.uninstall) }
+                    )
                 }
             }
 
@@ -390,6 +513,8 @@ struct PopoverView: View {
                     set: { model.setLaunchAtLogin($0) }
                 ),
                 launchAtLoginError: model.launchAtLoginError,
+                availableUpdate: model.availableUpdate,
+                onOpenUpdate: { url in NSWorkspace.shared.open(url) },
                 onQuit: {
                     model.stop()
                     NSApplication.shared.terminate(nil)
@@ -402,6 +527,7 @@ struct PopoverView: View {
         .onAppear {
             model.start()
             model.refreshLaunchAtLogin()
+            model.checkForUpdatesIfDue()
         }
     }
 }
@@ -495,7 +621,7 @@ private struct PopoverHeaderView: View {
     private var statusTooltip: String {
         switch helperStatus {
         case .connected: "Helper connected"
-        case .notInstalled: "Helper not installed — run scripts/install-helper.sh"
+        case .notInstalled: "Helper not installed — click Install helper…"
         case .unreachable(let msg): "Helper unreachable (\(msg))"
         case .unknown: "Connecting to helper…"
         }
@@ -542,29 +668,61 @@ private struct PopoverHeaderView: View {
 private struct WarningBannerView: View {
     let smcError: String?
     let helperStatus: HelperStatus
+    let helperVersion: String?
+    let helperVersionMismatch: Bool
+    let isHelperBusy: Bool
+    let helperActionMessage: String?
+    let onInstallHelper: () -> Void
 
-    private var warning: (text: String, isError: Bool)? {
+    private var warning: (text: String, isError: Bool, actionLabel: String?)? {
         if let e = smcError {
-            return ("SMC unavailable: \(e)", true)
+            return ("SMC unavailable: \(e)", true, nil)
         }
         switch helperStatus {
         case .notInstalled:
-            return ("Helper not installed — run scripts/install-helper.sh", false)
+            return ("Helper not installed — click Install helper…", false, "Install helper…")
         case .unreachable(let msg):
-            return ("Helper unreachable (\(msg))", false)
-        case .connected, .unknown:
+            return ("Helper unreachable (\(msg))", false, "Reinstall helper…")
+        case .connected:
+            if helperVersionMismatch, let hv = helperVersion {
+                return ("Helper v\(hv) differs from app v\(ThermaVersion.current)", false, "Reinstall helper…")
+            }
+            if let msg = helperActionMessage, !msg.isEmpty {
+                return (msg, true, nil)
+            }
+            return nil
+        case .unknown:
+            if let msg = helperActionMessage, !msg.isEmpty {
+                return (msg, true, nil)
+            }
             return nil
         }
     }
 
     var body: some View {
         if let w = warning {
-            HStack(spacing: 6) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                Text(w.text)
-                    .font(.caption2)
-                    .lineLimit(2)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                    Text(w.text)
+                        .font(.caption2)
+                        .lineLimit(3)
+                }
+                if let actionLabel = w.actionLabel {
+                    HStack(spacing: 6) {
+                        Button(isHelperBusy ? "Working…" : actionLabel, action: onInstallHelper)
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .disabled(isHelperBusy)
+                        if let msg = helperActionMessage, !msg.isEmpty, w.text != msg {
+                            Text(msg)
+                                .font(.caption2)
+                                .foregroundStyle(.red)
+                                .lineLimit(2)
+                        }
+                    }
+                }
             }
             .foregroundStyle(w.isError ? .red : .orange)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -718,6 +876,7 @@ private struct ActiveStatusStripView: View {
     let effectiveMode: EffectiveMode
     let overrideExpiry: Date?
     let note: String?
+    let capabilityNotice: String?
     let helperUsable: Bool
     let onCancelOverride: () -> Void
 
@@ -730,6 +889,9 @@ private struct ActiveStatusStripView: View {
     }
 
     private var statusInfo: (icon: String, text: String, tint: Color, canCancel: Bool)? {
+        if let cap = capabilityNotice {
+            return ("info.circle", cap, .secondary, false)
+        }
         switch effectiveMode {
         case .override(let o):
             var text = o.isMaxNow ? "Manual Max" : "Manual \(Int((o.fraction * 100).rounded()))%"
@@ -1051,6 +1213,25 @@ private struct AppTriggersSection: View {
 private struct SystemHealthSection: View {
     let smart: NVMeSMARTInfo?
     let battery: BatteryInfo?
+    let helperStatus: HelperStatus
+    let helperVersion: String?
+    let isHelperBusy: Bool
+    @Binding var checkForUpdates: Bool
+    let onInstallHelper: () -> Void
+    let onUninstallHelper: () -> Void
+
+    private var helperLabel: String {
+        switch helperStatus {
+        case .connected:
+            return helperVersion.map { "v\($0)" } ?? "Connected"
+        case .notInstalled:
+            return "Not installed"
+        case .unreachable:
+            return "Unreachable"
+        case .unknown:
+            return "Checking…"
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -1081,6 +1262,32 @@ private struct SystemHealthSection: View {
                     HealthRow(label: "Battery temp", value: String(format: "%.1f°", t))
                 }
             }
+
+            Divider().opacity(0.4).padding(.vertical, 2)
+            HealthRow(label: "Therma", value: "v\(ThermaVersion.current)")
+            HealthRow(label: "Helper", value: helperLabel)
+
+            HStack(spacing: 6) {
+                if helperStatus == .notInstalled {
+                    Button(isHelperBusy ? "Installing…" : "Install helper…", action: onInstallHelper)
+                        .buttonStyle(.bordered)
+                } else {
+                    Button(isHelperBusy ? "Working…" : "Reinstall helper…", action: onInstallHelper)
+                        .buttonStyle(.bordered)
+                    Button("Uninstall helper…", action: onUninstallHelper)
+                        .buttonStyle(.bordered)
+                }
+                Spacer()
+            }
+            .controlSize(.mini)
+            .disabled(isHelperBusy)
+            .padding(.top, 2)
+
+            Toggle("Check for updates", isOn: $checkForUpdates)
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .font(.caption)
+                .padding(.top, 2)
         }
     }
 }
@@ -1106,16 +1313,29 @@ private struct HealthRow: View {
 private struct PopoverFooterView: View {
     @Binding var launchAtLogin: Bool
     let launchAtLoginError: String?
+    let availableUpdate: ReleaseInfo?
+    let onOpenUpdate: (URL) -> Void
     let onQuit: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack {
+            HStack(spacing: 8) {
                 Toggle("Launch at login", isOn: $launchAtLogin)
                     .toggleStyle(.switch)
                     .controlSize(.mini)
                     .font(.caption)
                 Spacer()
+                if let update = availableUpdate {
+                    Button {
+                        onOpenUpdate(update.pageURL)
+                    } label: {
+                        Text("Update v\(update.version.description)")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open release \(update.tag) on GitHub")
+                }
                 Button("Quit", action: onQuit)
                     .keyboardShortcut("q")
                     .buttonStyle(.plain)

@@ -1,12 +1,16 @@
 #!/bin/bash
 # Installs the Therma root helper (thermad) as a LaunchDaemon. Run with sudo:
 #   sudo scripts/install-helper.sh
-# Idempotent: safe to re-run (replaces binary + plist, reloads the daemon).
+# Also invoked from inside Therma.app/Contents/Resources/install-helper.sh.
+# Idempotent: safe to re-run (replaces binary + plist, cleans up legacy label, reloads daemon).
 set -euo pipefail
 
-LABEL="local.therma.thermad"
+LABEL="io.github.gitpash.thermad"
+LEGACY_LABEL="local.therma.thermad"
 DEST_BIN="/Library/PrivilegedHelperTools/$LABEL"
 PLIST="/Library/LaunchDaemons/$LABEL.plist"
+LEGACY_BIN="/Library/PrivilegedHelperTools/$LEGACY_LABEL"
+LEGACY_PLIST="/Library/LaunchDaemons/$LEGACY_LABEL.plist"
 SOCK="/var/run/therma.sock"
 LOG="/var/log/therma-thermad.log"
 
@@ -17,9 +21,13 @@ if [[ $EUID -ne 0 ]]; then
     exit 1
 fi
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 SRC=""
-for c in "$ROOT/build/Therma.app/Contents/Resources/thermad" "$ROOT/.build/release/thermad"; do
+for c in \
+    "$SCRIPT_DIR/thermad" \
+    "$ROOT/build/Therma.app/Contents/Resources/thermad" \
+    "$ROOT/.build/release/thermad"; do
     if [[ -x "$c" ]]; then SRC="$c"; break; fi
 done
 if [[ -z "$SRC" ]]; then
@@ -27,6 +35,12 @@ if [[ -z "$SRC" ]]; then
     exit 1
 fi
 step "Using $SRC"
+
+if launchctl print "system/$LEGACY_LABEL" >/dev/null 2>&1 || [[ -e "$LEGACY_PLIST" || -e "$LEGACY_BIN" ]]; then
+    step "Cleaning up legacy helper ($LEGACY_LABEL)"
+    launchctl bootout "system/$LEGACY_LABEL" 2>/dev/null || true
+    rm -f "$LEGACY_PLIST" "$LEGACY_BIN"
+fi
 
 step "Stopping any previous daemon (ignore errors if not loaded)"
 launchctl bootout "system/$LABEL" 2>/dev/null || true

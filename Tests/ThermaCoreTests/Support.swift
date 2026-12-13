@@ -20,3 +20,6 @@ func makeController(
 }
 
 let twoFans = [FanLimits(min: 2317, max: 6800), FanLimits(min: 2317, max: 6800)]
+
+/// Peer policy for socket tests: only the user running the tests.
+let allowCurrentUser: PeerCheck = PeerPolicy.only([getuid()])

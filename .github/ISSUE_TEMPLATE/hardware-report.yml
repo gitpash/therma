@@ -1,0 +1,58 @@
+name: Hardware report
+description: Report how Therma behaves on your Mac (most useful contribution)
+title: "[hw] <model identifier> / macOS <version>"
+labels: ["hardware-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks. Run `therma-probe --report` and `sudo thermad --self-test` first (see docs/COMPATIBILITY.md). Review the output for personal data before pasting.
+  - type: input
+    id: model
+    attributes:
+      label: Model identifier
+      description: "`sysctl -n hw.model`"
+      placeholder: Mac14,9
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      placeholder: "27.0 (build ...)"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Therma version
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: Did fan control work?
+      options:
+        - Yes, fully
+        - Partially
+        - No, writes failed
+        - Not tried (read-only only)
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: therma-probe --report output
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: selftest
+    attributes:
+      label: thermad --self-test output
+      render: text
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Anything odd, last lines of /var/log/therma-thermad.log, etc.

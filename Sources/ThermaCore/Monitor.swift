@@ -9,6 +9,8 @@ public enum SensorGroupID: String, CaseIterable, Sendable {
     case ssd = "SSD"
     case battery = "Battery"
     case chassis = "Chassis"
+    /// Generic fallback bucket for Macs where no curated key matched (see `SensorKeySelection`).
+    case other = "Other"
 }
 
 public struct SensorGroup: Sendable, Identifiable {
@@ -38,15 +40,38 @@ public enum SensorGrouping {
         value.isFinite && validRange.contains(value)
     }
 
-    public static func groups(from readings: [(key: String, value: Double)]) -> [SensorGroup] {
+    public static func groups(
+        from readings: [(key: String, value: Double)], fallback: SensorGroupID? = nil
+    ) -> [SensorGroup] {
         var buckets: [SensorGroupID: [Double]] = [:]
         for r in readings {
-            guard let g = group(forKey: r.key), isValid(r.value) else { continue }
+            guard let g = group(forKey: r.key) ?? fallback, isValid(r.value) else { continue }
             buckets[g, default: []].append(r.value)
         }
         return SensorGroupID.allCases.compactMap { id in
             guard let v = buckets[id], !v.isEmpty else { return nil }
             return SensorGroup(group: id, average: v.reduce(0, +) / Double(v.count), maximum: v.max()!, count: v.count)
+        }
+    }
+}
+
+/// Pure helpers for choosing which SMC keys to poll.
+public enum SensorKeySelection {
+    /// Keys that map to a curated group (CPU/GPU/SSD/battery/chassis).
+    public static func curated(from keys: [String]) -> [String] {
+        keys.filter { SensorGrouping.group(forKey: $0) != nil }
+    }
+
+    /// Candidates for the generic fallback: `T*` keys, excluding the `Tf*` virtual outliers.
+    public static func isGenericCandidate(_ key: String) -> Bool {
+        key.utf8.count == 4 && key.hasPrefix("T") && !key.hasPrefix("Tf")
+    }
+
+    /// Keeps the candidates whose current reading is a plausible temperature (15...120 °C, flt/sp78).
+    public static func generic(from keys: [String], read: (String) -> (type: String, value: Double?)?) -> [String] {
+        keys.filter(isGenericCandidate).filter { k in
+            guard let r = read(k), r.type == "flt " || r.type == "sp78", let v = r.value else { return false }
+            return SensorGrouping.isValid(v)
         }
     }
 }
@@ -93,7 +118,7 @@ public struct SensorSnapshot: Sendable {
     public let error: String?
 
     public var cpuMax: Double? {
-        groups.filter { $0.group == .cpuP || $0.group == .cpuE }.map(\.maximum).max()
+        groups.filter { $0.group == .cpuP || $0.group == .cpuE || $0.group == .other }.map(\.maximum).max()
     }
     public var avgRPM: Double? {
         fans.isEmpty ? nil : fans.map(\.actualRPM).reduce(0, +) / Double(fans.count)
@@ -110,6 +135,10 @@ public struct SensorSnapshot: Sendable {
 public actor Monitor {
     private var client: SMCClient?
     private var tempKeys: [String]?
+    private var genericKeys = false
+    private var lastEnumerationAttempt: TimeInterval?
+    /// How long a "no usable temperature keys" result is cached before enumerating ~2400 SMC keys again.
+    private let enumerationRetryInterval: TimeInterval = 60
     private var lastSMART: NVMeSMARTInfo?
     private var lastSMARTMonotonic: TimeInterval?
     private var lastBattery: BatteryInfo?
@@ -128,16 +157,27 @@ public actor Monitor {
         var fans: [FanStatus] = []
         if let activeClient = client {
             var connectionLost = false
-            if tempKeys == nil || tempKeys?.isEmpty == true {
+            let monoNow = MonotonicClock.now()
+            let retryDue = lastEnumerationAttempt.map { monoNow - $0 >= enumerationRetryInterval } ?? true
+            if (tempKeys == nil || tempKeys?.isEmpty == true) && retryDue {
+                lastEnumerationAttempt = monoNow
                 do {
                     let all = try activeClient.enumerateAllKeyNames()
-                    let filtered = all.filter { SensorGrouping.group(forKey: $0) != nil }
-                    if !filtered.isEmpty { tempKeys = filtered }
+                    var chosen = SensorKeySelection.curated(from: all)
+                    var generic = false
+                    if chosen.isEmpty {
+                        chosen = SensorKeySelection.generic(from: all) { key in
+                            (try? activeClient.readKey(key)).map { ($0.dataType, $0.doubleValue) }
+                        }
+                        generic = !chosen.isEmpty
+                    }
+                    // An empty result stays cached (negative) until the retry interval elapses.
+                    if !chosen.isEmpty { tempKeys = chosen; genericKeys = generic }
                 } catch SMCError.callFailed(let key, let kr) {
                     connectionLost = true
                     errorText = SMCError.callFailed(key: key, kernReturn: kr).description
                 } catch {
-                    // leave tempKeys nil so next tick retries
+                    // retried after `enumerationRetryInterval`
                 }
             }
             if !connectionLost {
@@ -156,7 +196,7 @@ public actor Monitor {
                         continue
                     }
                 }
-                groups = SensorGrouping.groups(from: readings)
+                groups = SensorGrouping.groups(from: readings, fallback: genericKeys ? .other : nil)
                 if !connectionLost {
                     let report = activeClient.readFanReport()
                     fans = report.fans.compactMap { f in
@@ -176,6 +216,7 @@ public actor Monitor {
             }
             if connectionLost {
                 client = nil
+                lastEnumerationAttempt = nil
             }
         }
         let monoNow = MonotonicClock.now()

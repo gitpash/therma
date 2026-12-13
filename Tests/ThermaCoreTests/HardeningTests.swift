@@ -157,14 +157,14 @@ private func writeAll(_ bytes: [UInt8], to fd: Int32) -> Bool {
         defer { unlink(regPath) }
         try Data("keep me".utf8).write(to: URL(fileURLWithPath: regPath))
 
-        let s1 = HelperServer(path: regPath, controller: FanController(writer: InMemorySMCWriter()))
+        let s1 = HelperServer(path: regPath, peerCheck: allowCurrentUser, controller: FanController(writer: InMemorySMCWriter()))
         #expect(throws: HelperServerError.self) { try s1.start() }
         #expect(FileManager.default.fileExists(atPath: regPath))
 
         let linkPath = tempPath("link")
         defer { unlink(linkPath) }
         #expect(symlink(regPath, linkPath) == 0)
-        let s2 = HelperServer(path: linkPath, controller: FanController(writer: InMemorySMCWriter()))
+        let s2 = HelperServer(path: linkPath, peerCheck: allowCurrentUser, controller: FanController(writer: InMemorySMCWriter()))
         #expect(throws: HelperServerError.self) { try s2.start() }
         var st = stat()
         #expect(lstat(linkPath, &st) == 0)
@@ -172,7 +172,7 @@ private func writeAll(_ bytes: [UInt8], to fd: Int32) -> Bool {
 
     @Test func doubleStartRejected() throws {
         let path = tempPath()
-        let server = HelperServer(path: path, controller: FanController(writer: InMemorySMCWriter()))
+        let server = HelperServer(path: path, peerCheck: allowCurrentUser, controller: FanController(writer: InMemorySMCWriter()))
         try server.start()
         defer { server.stop() }
         #expect(throws: HelperServerError.self) { try server.start() }
@@ -181,7 +181,7 @@ private func writeAll(_ bytes: [UInt8], to fd: Int32) -> Bool {
     @Test func concurrentMultiClientStress() async throws {
         let path = tempPath()
         let w = InMemorySMCWriter()
-        let server = HelperServer(path: path, controller: FanController(writer: w))
+        let server = HelperServer(path: path, peerCheck: allowCurrentUser, controller: FanController(writer: w))
         try server.start()
         defer { server.stop() }
 
@@ -214,7 +214,7 @@ private func writeAll(_ bytes: [UInt8], to fd: Int32) -> Bool {
         let path = tempPath()
         let server = HelperServer(
             path: path,
-            controller: FanController(writer: InMemorySMCWriter()),
+            peerCheck: allowCurrentUser, controller: FanController(writer: InMemorySMCWriter()),
             clientIdleTimeout: 0.25
         )
         try server.start()
@@ -241,7 +241,7 @@ private func writeAll(_ bytes: [UInt8], to fd: Int32) -> Bool {
 
     @Test func partialChunkedReadAndPipelinedLines() throws {
         let path = tempPath()
-        let server = HelperServer(path: path, controller: FanController(writer: InMemorySMCWriter()))
+        let server = HelperServer(path: path, peerCheck: allowCurrentUser, controller: FanController(writer: InMemorySMCWriter()))
         try server.start()
         defer { server.stop() }
 
@@ -278,7 +278,7 @@ private func writeAll(_ bytes: [UInt8], to fd: Int32) -> Bool {
 
     @Test func oversizedLineWithNewlineClosesConnection() throws {
         let path = tempPath()
-        let server = HelperServer(path: path, controller: FanController(writer: InMemorySMCWriter()))
+        let server = HelperServer(path: path, peerCheck: allowCurrentUser, controller: FanController(writer: InMemorySMCWriter()))
         try server.start()
         defer { server.stop() }
 
@@ -316,7 +316,7 @@ private func writeAll(_ bytes: [UInt8], to fd: Int32) -> Bool {
         // Over real socket: server must stay alive and reject malformed bytes without writing SMC.
         let path = tempPath()
         let w = InMemorySMCWriter()
-        let server = HelperServer(path: path, controller: FanController(writer: w))
+        let server = HelperServer(path: path, peerCheck: allowCurrentUser, controller: FanController(writer: w))
         try server.start()
         defer { server.stop() }
 

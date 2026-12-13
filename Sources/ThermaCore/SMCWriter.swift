@@ -93,6 +93,12 @@ public protocol SMCWriter: AnyObject, Sendable {
     func readNumber(_ key: String) throws -> Double
     /// Raw write. Implementations MUST re-validate via `SMCWriteGuard.validate`.
     func writeKey(_ key: String, bytes: [UInt8]) throws
+    /// Type/size of a key as the SMC reports it (read-only); nil when unknown/unreadable.
+    func keyInfo(_ key: String) -> (type: String, size: Int)?
+}
+
+public extension SMCWriter {
+    func keyInfo(_ key: String) -> (type: String, size: Int)? { nil }
 }
 
 /// Fan-level facade that enforces whitelist, mode 0/1 and RPM clamping to the SMC-reported [Mn, Mx].
@@ -103,6 +109,13 @@ public struct GuardedSMCWriter: Sendable {
     public func fanCount() throws -> Int {
         let raw = try inner.readNumber("FNum")
         guard raw.isFinite, let n = Int(exactly: raw.rounded()), n > 0 else { throw SMCWriteError.noFans }
+        return min(n, SMCWriteGuard.maxFanIndex + 1)
+    }
+
+    /// Raw FNum (0 on fanless Macs). Throws only when the key is unreadable.
+    public func rawFanCount() throws -> Int {
+        let raw = try inner.readNumber("FNum")
+        guard raw.isFinite, let n = Int(exactly: raw.rounded()), n >= 0 else { throw SMCWriteError.noFans }
         return min(n, SMCWriteGuard.maxFanIndex + 1)
     }
 
@@ -140,17 +153,39 @@ public final class InMemorySMCWriter: SMCWriter, @unchecked Sendable {
     private var values: [String: Double]
     private var _writes: [Write] = []
     private var _failWrites = false
+    private var _ignoreModeWrites = false
+    private var infos: [String: (type: String, size: Int)] = [:]
 
-    public init(fans: Int = 2, minRPM: Double = 2317, maxRPM: Double = 6800) {
+    /// `ftst: true` adds an `Ftst` key (ui8) so capability notes can be tested.
+    public init(fans: Int = 2, minRPM: Double = 2317, maxRPM: Double = 6800, ftst: Bool = false) {
         var v: [String: Double] = ["FNum": Double(fans)]
+        var info: [String: (type: String, size: Int)] = ["FNum": ("ui8 ", 1)]
         for i in 0..<fans {
             v["F\(i)Mn"] = minRPM
             v["F\(i)Mx"] = maxRPM
             v["F\(i)Md"] = 0
             v["F\(i)Tg"] = minRPM
+            v["F\(i)Ac"] = minRPM
+            for k in ["Mn", "Mx", "Tg", "Ac"] { info["F\(i)\(k)"] = ("flt ", 4) }
+            info["F\(i)Md"] = ("ui8 ", 1)
         }
+        if ftst { v["Ftst"] = 0; info["Ftst"] = ("ui8 ", 1) }
         values = v
+        infos = info
     }
+
+    public func keyInfo(_ key: String) -> (type: String, size: Int)? {
+        lock.lock(); defer { lock.unlock() }
+        return infos[key]
+    }
+    /// Test hook: override the reported type/size of a key (nil removes it).
+    public func setKeyInfo(_ key: String, type: String?, size: Int = 4) {
+        lock.lock(); defer { lock.unlock() }
+        infos[key] = type.map { ($0, size) }
+    }
+    public func removeValue(_ key: String) { lock.lock(); values[key] = nil; lock.unlock() }
+    /// Test hook: simulate thermalmonitord silently overriding Md back to 0.
+    public func setIgnoreModeWrites(_ f: Bool) { lock.lock(); _ignoreModeWrites = f; lock.unlock() }
 
     public var writes: [Write] { lock.lock(); defer { lock.unlock() }; return _writes }
     public func setFailing(_ f: Bool) { lock.lock(); _failWrites = f; lock.unlock() }
@@ -170,8 +205,14 @@ public final class InMemorySMCWriter: SMCWriter, @unchecked Sendable {
         if _failWrites { throw SMCWriteError.hardware("simulated failure") }
         _writes.append(Write(key: key, bytes: bytes))
         switch SMCWriteGuard.classify(key)! {
-        case .mode: values[key] = Double(bytes[0])
-        case .target: values[key] = SMCWriteGuard.decodeTarget(bytes)
+        case .mode:
+            if !_ignoreModeWrites { values[key] = Double(bytes[0]) }
+        case .target:
+            let v = SMCWriteGuard.decodeTarget(bytes)
+            values[key] = v
+            // Dry-run/self-test simulation: a forced fan spins straight to its target.
+            let fan = key.dropFirst().prefix(1)
+            if values["F\(fan)Md"] == 1, let v { values["F\(fan)Ac"] = v }
         }
     }
 }
@@ -180,27 +221,54 @@ public final class InMemorySMCWriter: SMCWriter, @unchecked Sendable {
 
 public final class RealSMCWriter: SMCWriter, @unchecked Sendable {
     private let lock = NSLock()
-    private let reader: SMCClient
+    private var reader: SMCClient
     private var connection: io_connect_t = IO_OBJECT_NULL
 
     public init() throws {
         reader = try SMCClient()
+        connection = try Self.openConnection()
+    }
+
+    deinit { if connection != IO_OBJECT_NULL { IOServiceClose(connection) } }
+
+    private static func openConnection() throws -> io_connect_t {
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSMC"))
         guard service != IO_OBJECT_NULL else { throw SMCError.serviceNotFound }
         defer { IOObjectRelease(service) }
         var conn: io_connect_t = IO_OBJECT_NULL
         let kr = IOServiceOpen(service, mach_task_self_, 0, &conn)
         guard kr == KERN_SUCCESS else { throw SMCError.openFailed(kr) }
-        connection = conn
+        return conn
     }
 
-    deinit { if connection != IO_OBJECT_NULL { IOServiceClose(connection) } }
+    /// Re-opens both connections (e.g. after sleep/wake or an SMC restart). Caller holds `lock`.
+    private func reconnectLocked() {
+        if let r = try? SMCClient() { reader = r }
+        if let c = try? Self.openConnection() {
+            if connection != IO_OBJECT_NULL { IOServiceClose(connection) }
+            connection = c
+        }
+    }
+
+    /// Reads via the read-only client, reconnecting once if the kernel call itself failed.
+    private func readLocked(_ key: String) throws -> SMCKeyReading {
+        do { return try reader.readKey(key) } catch SMCError.callFailed {
+            reconnectLocked()
+            return try reader.readKey(key)
+        }
+    }
 
     public func readNumber(_ key: String) throws -> Double {
         lock.lock(); defer { lock.unlock() }
-        let r = try reader.readKey(key)
+        let r = try readLocked(key)
         guard let v = r.doubleValue else { throw SMCError.invalidKey(key) }
         return v
+    }
+
+    public func keyInfo(_ key: String) -> (type: String, size: Int)? {
+        lock.lock(); defer { lock.unlock() }
+        guard let r = try? readLocked(key) else { return nil }
+        return (r.dataType, Int(r.dataSize))
     }
 
     public func writeKey(_ key: String, bytes: [UInt8]) throws {
@@ -208,7 +276,7 @@ public final class RealSMCWriter: SMCWriter, @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
 
         // Verify size and type against the live SMC before touching anything.
-        let info = try reader.readKey(key)
+        let info = try readLocked(key)
         let expectedType = SMCWriteGuard.classify(key).map { kind -> String in
             if case .mode = kind { return "ui8 " } else { return "flt " }
         }
@@ -231,6 +299,7 @@ public final class RealSMCWriter: SMCWriter, @unchecked Sendable {
             connection, UInt32(THERMA_SMC_KERNEL_INDEX),
             &input, MemoryLayout<ThermaSMCKeyData>.stride, &output, &outSize)
         guard kr == KERN_SUCCESS else {
+            reconnectLocked()  // next call gets a fresh connection
             throw SMCWriteError.hardware("IOConnectCallStructMethod 0x\(String(kr, radix: 16)) for \(key) (root required?)")
         }
         guard output.result == 0 else {

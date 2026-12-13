@@ -33,6 +33,11 @@ public struct SMCKeyReading: Sendable {
     public let doubleValue: Double?
     public let intValue: Int?
 
+    public init(key: String, dataType: String, dataSize: UInt32, rawBytes: [UInt8], doubleValue: Double?, intValue: Int?) {
+        self.key = key; self.dataType = dataType; self.dataSize = dataSize
+        self.rawBytes = rawBytes; self.doubleValue = doubleValue; self.intValue = intValue
+    }
+
     public var hexString: String {
         rawBytes.map { String(format: "%02x", $0) }.joined(separator: " ")
     }

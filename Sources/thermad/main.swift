@@ -2,8 +2,9 @@ import Foundation
 import ThermaCore
 
 // thermad — root fan-control helper. Usage:
-//   thermad [--socket PATH] [--mode 0666] [--watchdog SECONDS] [--dry-run]
+//   thermad [--socket PATH] [--mode 0666] [--watchdog SECONDS] [--dry-run] [--self-test] [--version]
 // --dry-run uses an in-memory fake SMC (no hardware access, no root needed) and prints every write.
+// --self-test (root, run it yourself) briefly forces each fan, verifies readback, always restores auto, prints PASS/FAIL.
 
 signal(SIGPIPE, SIG_IGN)
 setvbuf(stdout, nil, _IOLBF, 0)
@@ -13,6 +14,7 @@ var socketPath = HelperProtocol.defaultSocketPath
 var mode: mode_t = 0o666
 var watchdog: TimeInterval = 6
 var dryRun = false
+var selfTest = false
 
 var args = CommandLine.arguments.dropFirst().makeIterator()
 while let a = args.next() {
@@ -36,8 +38,19 @@ while let a = args.next() {
         }
         watchdog = v
     case "--dry-run": dryRun = true
+    case "--self-test": selfTest = true
+    case "--version":
+        print("thermad \(ThermaVersion.current)")
+        exit(0)
     case "-h", "--help":
-        print("usage: thermad [--socket PATH] [--mode OCTAL] [--watchdog SECONDS] [--dry-run]")
+        print("""
+            usage: thermad [--socket PATH] [--mode OCTAL] [--watchdog SECONDS] [--dry-run] [--self-test] [--version]
+              --dry-run    use an in-memory fake SMC (no hardware, no root)
+              --self-test  needs root; briefly forces each fan (~4 s), verifies readback and that the fan moves,
+                           always restores automatic mode, and prints a PASS/FAIL report for a GitHub issue.
+                           Quit the Therma app first. Combine with --dry-run to see the output without hardware.
+              --version    print the build version
+            """)
         exit(0)
     default:
         fputs("thermad: unknown argument \(a)\n", stderr)
@@ -57,6 +70,20 @@ if dryRun {
         fputs("thermad: cannot open AppleSMC: \(error)\n", stderr)
         exit(1)
     }
+}
+
+if selfTest {
+    if !dryRun && geteuid() != 0 {
+        fputs("thermad: --self-test needs root: sudo thermad --self-test\n", stderr)
+        exit(77)
+    }
+    // Never be interrupted while fans are forced: the restore step below must run.
+    signal(SIGINT, SIG_IGN)
+    signal(SIGTERM, SIG_IGN)
+    let header = "Therma self-test: thermad \(ThermaVersion.current), \(SystemMaintenance.hardwareModel()), macOS \(ProcessInfo.processInfo.operatingSystemVersionString)\(dryRun ? " (DRY RUN, fake SMC)" : "")"
+    let result = SelfTest(writer: writer, header: header).run()
+    print(result.render())
+    exit(result.passed ? 0 : 1)
 }
 
 let controller = FanController(writer: writer, watchdogTimeout: watchdog, log: log)

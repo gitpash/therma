@@ -1,0 +1,37 @@
+name: Bug report
+description: Something does not work as expected
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Security problems: do not file here, see SECURITY.md. If fans are stuck, run `sudo launchctl bootout system/io.github.gitpash.thermad` first.
+  - type: input
+    id: model
+    attributes:
+      label: Model identifier and macOS version
+      placeholder: Mac14,9 / macOS 27.0
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Therma version
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Last lines of /var/log/therma-thermad.log
+      render: text

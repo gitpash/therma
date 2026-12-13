@@ -15,14 +15,36 @@ public enum HelperServerError: Error, CustomStringConvertible, Sendable {
     }
 }
 
+/// Decides whether a connecting peer (by effective uid, from `getpeereid`) may use the helper.
+public typealias PeerCheck = @Sendable (_ uid: uid_t) -> Bool
+
+public enum PeerPolicy {
+    /// uid of the user logged in at the console (owner of /dev/console), if any.
+    public static func consoleUID() -> uid_t? {
+        var st = stat()
+        guard stat("/dev/console", &st) == 0 else { return nil }
+        return st.st_uid
+    }
+
+    /// Default policy: root or the current console user. Evaluated per connection, so fast user switching works.
+    public static let rootOrConsoleUser: PeerCheck = { uid in
+        uid == 0 || (PeerPolicy.consoleUID().map { $0 == uid } ?? false)
+    }
+
+    public static func only(_ uids: Set<uid_t>) -> PeerCheck { { uids.contains($0) } }
+}
+
 /// Unix-domain-socket server for the helper. Pure POSIX; works without root on a temp path.
 ///
-/// Socket mode defaults to 0666: any local user's process may talk to it. This is acceptable because the
-/// only reachable actions are "fans to a speed within [Mn, Mx]" or "back to auto", guarded by the key
-/// whitelist, and a 6 s dead-man watchdog. Pass a stricter `mode` (e.g. 0660 + chgrp) to restrict.
+/// Socket file mode defaults to 0666 on purpose: the app runs as the (non-root, arbitrary-group) console user and
+/// must be able to `connect()`. Access control is therefore NOT done with file permissions but with the peer
+/// credentials of every accepted connection (`getpeereid`): only root and the console user are served, others are
+/// closed before they take a client slot. Reachable actions are additionally limited to "fans to a speed within
+/// [Mn, Mx]" or "back to auto", the key whitelist, and a dead-man watchdog. Pass a stricter `mode` to restrict further.
 public final class HelperServer: @unchecked Sendable {
     public let path: String
     private let mode: mode_t
+    private let peerCheck: PeerCheck
     private let controller: FanController
     private let tickInterval: TimeInterval
     private let clientIdleTimeout: TimeInterval
@@ -37,6 +59,7 @@ public final class HelperServer: @unchecked Sendable {
     public init(
         path: String = HelperProtocol.defaultSocketPath,
         mode: mode_t = 0o666,
+        peerCheck: @escaping PeerCheck = PeerPolicy.rootOrConsoleUser,
         controller: FanController,
         tickInterval: TimeInterval = 0.25,
         clientIdleTimeout: TimeInterval? = nil,
@@ -44,6 +67,7 @@ public final class HelperServer: @unchecked Sendable {
     ) {
         self.path = path
         self.mode = mode
+        self.peerCheck = peerCheck
         self.controller = controller
         self.tickInterval = tickInterval
         self.clientIdleTimeout = clientIdleTimeout ?? max(controller.watchdogTimeout * 2, 15)
@@ -96,7 +120,12 @@ public final class HelperServer: @unchecked Sendable {
             }
         }
         guard bindResult == 0 else { let e = errno; close(fd); throw HelperServerError.syscall("bind", e) }
-        chmod(path, mode)
+        guard chmod(path, mode) == 0 else {
+            let e = errno
+            close(fd)
+            unlink(path)
+            throw HelperServerError.syscall("chmod", e)
+        }
         guard listen(fd, 16) == 0 else {
             let e = errno
             close(fd)
@@ -142,6 +171,13 @@ public final class HelperServer: @unchecked Sendable {
             if (pfd.revents & Int16(POLLERR | POLLNVAL)) != 0 { break }
             let c = accept(fd, nil, nil)
             guard c >= 0 else { continue }
+            var peerUID: uid_t = 0
+            var peerGID: gid_t = 0
+            guard getpeereid(c, &peerUID, &peerGID) == 0, peerCheck(peerUID) else {
+                log("rejected connection from uid \(peerUID)")
+                close(c)
+                continue
+            }
             var one: Int32 = 1
             setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
             var sndTimeout = timeval(tv_sec: 2, tv_usec: 0)
@@ -253,7 +289,7 @@ public enum HelperStatus: Equatable, Sendable {
 public final class ThermaHelperClient: @unchecked Sendable {
     public let path: String
     private let timeout: TimeInterval
-    private let queue = DispatchQueue(label: "local.therma.helper-client")
+    private let queue = DispatchQueue(label: "io.github.gitpash.therma.helper-client")
     private let statusLock = NSLock()
     private var fd: Int32 = -1
     private var _status: HelperStatus = .unknown

@@ -70,9 +70,9 @@ public struct FanProfile: Codable, Equatable, Sendable {
 }
 
 public extension SensorSnapshot {
-    /// Max of the curated CPU (P/E) and GPU groups — the temperature the control loop reacts to.
+    /// Max of the curated CPU (P/E) and GPU groups (or the generic `.other` fallback on unknown Macs) — the temperature the control loop reacts to.
     var controlTemp: Double? {
-        groups.filter { $0.group == .cpuP || $0.group == .cpuE || $0.group == .gpu }
+        groups.filter { $0.group == .cpuP || $0.group == .cpuE || $0.group == .gpu || $0.group == .other }
             .map(\.maximum).max()
     }
 }
@@ -191,7 +191,7 @@ public struct FanPolicyEngine: Sendable {
 public struct ManualOverride: Codable, Equatable, Sendable {
     public var fraction: Double
     public var isMaxNow: Bool
-    public var expiresAt: TimeInterval?   // unix time; nil = until cancelled
+    public var expiresAt: TimeInterval?   // MonotonicClock seconds (see `percent`/`maxNow`); nil = until cancelled
 
     public init(fraction: Double, isMaxNow: Bool = false, expiresAt: TimeInterval? = nil) {
         self.fraction = min(1, max(0, fraction)); self.isMaxNow = isMaxNow; self.expiresAt = expiresAt
