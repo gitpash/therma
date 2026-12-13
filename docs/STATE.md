@@ -110,6 +110,9 @@ open build/Therma.app
   - `SystemMaintenance`: removed invalid `maxCapacity` (%) fallback from `BatteryInfo.healthPercent`.
   - `Profiles`: immediate cap clamp when switching to lower-`maxFraction` profile (e.g. `Performance` → `Silent`), direct transition to `.auto` when stepping below curve start (`c - maxStepDown <= eps`), backward clock jump guard on `minDwell`, corrupt `settings.json` backup to `settings.json.corrupt` on decode failure.
   - `scripts/install-helper.sh`: removed redundant `launchctl kickstart -k` after `bootstrap`.
+- **Control Center UI Redesign (2026-12-12):**
+  - Redesigned `ThermaApp` menu-bar label (`fan` / `fan.fill` SF Symbol + monospaced temp/RPM) and popover (`300 pt` compact width, native Light/Dark card styling, single-row header with helper status dot + thermal state capsule, conditional warning banner, 4 Control Center mode tiles with active trigger badge + conditional override/trigger status strip, compact telemetry card with 4pt fan progress bars + tooltips + 3 key CPU/GPU/SSD temp chips, 4 `@AppStorage`-persisted collapsible sections for Manual Control / All Sensors / App Triggers with human app names / System Health, and mini-switch Launch at login + Quit footer).
+  - Refactored into separate SwiftUI `View` structs with narrow inputs per Apple's `swiftui-specialist` guidelines while preserving 100% of `ThermaModel` logic. Verified `swift test` (73/73) and `scripts/build-app.sh` with 0 warnings.
 
 ### Open risks
 - Ad-hoc signed daemon in /Library/PrivilegedHelperTools: fine locally; no SMAppService/notarization.

@@ -214,255 +214,918 @@ struct ThermaApp: App {
             MenuLabel(model: model)
         }
         .menuBarExtraStyle(.window)
+        .windowResizability(.contentSize)
     }
 }
 
+// MARK: - Menu Bar Label
+
 struct MenuLabel: View {
     let model: ThermaModel
+
+    private var isForced: Bool {
+        model.snapshot.fans.contains { $0.mode == .forced }
+    }
+
+    private var title: String {
+        if let rpm = model.snapshot.avgRPM, rpm >= 1 {
+            return ThermaFormat.menuBarTitle(cpuMax: model.snapshot.cpuMax, avgRPM: rpm)
+        }
+        return model.snapshot.cpuMax.map(ThermaFormat.temp) ?? "—"
+    }
+
     var body: some View {
-        Text(
-            ThermaFormat.menuBarTitle(
-                cpuMax: model.snapshot.cpuMax, avgRPM: model.snapshot.avgRPM)
-        )
-        .monospacedDigit()
+        HStack(spacing: 4) {
+            Image(systemName: isForced ? "fan.fill" : "fan")
+            Text(title)
+                .monospacedDigit()
+        }
         .task { model.start() }
     }
 }
 
+// MARK: - Popover Root
+
 struct PopoverView: View {
     @Bindable var model: ThermaModel
+
+    @AppStorage("ui.expandManual") private var expandManual = false
+    @AppStorage("ui.expandSensors") private var expandSensors = false
+    @AppStorage("ui.expandTriggers") private var expandTriggers = false
+    @AppStorage("ui.expandHealth") private var expandHealth = false
+
     @State private var manualPercent: Double = 60
-    @State private var timerMinutes: Int = 0   // 0 = no timer
+    @State private var timerMinutes: Int = 0
     @State private var newBundleID = ""
+
+    private var helperUsable: Bool { model.helperStatus == .connected }
+
+    private var manualExpandedBinding: Binding<Bool> {
+        Binding(
+            get: { expandManual || model.hasActiveOverride },
+            set: { expandManual = $0 }
+        )
+    }
+
+    private var manualSummary: String {
+        if case .override(let o) = model.effectiveMode {
+            return o.isMaxNow ? "Max" : "\(Int((o.fraction * 100).rounded()))%"
+        }
+        return "Off"
+    }
+
+    private var healthSummary: String {
+        let s = model.snapshot
+        var parts: [String] = []
+        if let m = s.smart, m.smartReadable {
+            parts.append("SSD \(m.percentageUsed)%")
+        }
+        if let c = s.battery?.cycleCount {
+            parts.append("\(c) cyc")
+        }
+        return parts.isEmpty ? "n/a" : parts.joined(separator: " · ")
+    }
+
+    private var ssdTemp: Double? {
+        model.snapshot.group(.ssd)?.maximum
+            ?? model.snapshot.smart?.temperatureCelsius.map(Double.init)
+    }
 
     var body: some View {
         let s = model.snapshot
-        VStack(alignment: .leading, spacing: 12) {
-            if let e = s.error {
-                Text("SMC unavailable: \(e)").font(.caption).foregroundStyle(.red)
+        VStack(alignment: .leading, spacing: 10) {
+            PopoverHeaderView(
+                helperStatus: model.helperStatus,
+                thermalState: s.thermalState
+            )
+
+            WarningBannerView(
+                smcError: s.error,
+                helperStatus: model.helperStatus
+            )
+
+            ModeTilesView(
+                effectiveMode: model.effectiveMode,
+                helperUsable: helperUsable,
+                onSelect: { model.select($0) }
+            )
+
+            ActiveStatusStripView(
+                effectiveMode: model.effectiveMode,
+                overrideExpiry: model.overrideExpiry,
+                note: model.note,
+                helperUsable: helperUsable,
+                onCancelOverride: { model.cancelOverride() }
+            )
+
+            TelemetryCardView(
+                fans: s.fans,
+                cpuMax: s.cpuMax,
+                gpuMax: s.group(.gpu)?.maximum,
+                ssdMax: ssdTemp
+            )
+
+            VStack(spacing: 6) {
+                CollapsibleCard(
+                    title: "Manual Control",
+                    icon: "slider.horizontal.3",
+                    summary: manualSummary,
+                    isExpanded: manualExpandedBinding
+                ) {
+                    ManualControlSection(
+                        manualPercent: $manualPercent,
+                        timerMinutes: $timerMinutes,
+                        helperUsable: helperUsable,
+                        hasActiveOverride: model.hasActiveOverride,
+                        onApply: {
+                            model.setManual(
+                                percent: manualPercent,
+                                minutes: timerMinutes == 0 ? nil : timerMinutes
+                            )
+                        },
+                        onMax: {
+                            model.maxNow(minutes: timerMinutes == 0 ? nil : timerMinutes)
+                        },
+                        onCancel: { model.cancelOverride() }
+                    )
+                }
+
+                CollapsibleCard(
+                    title: "All Sensors",
+                    icon: "thermometer.medium",
+                    summary: s.groups.isEmpty ? "—" : "\(s.groups.count) groups",
+                    isExpanded: $expandSensors
+                ) {
+                    AllSensorsSection(groups: s.groups)
+                }
+
+                CollapsibleCard(
+                    title: "App Triggers",
+                    icon: "bolt.circle",
+                    summary: model.triggerIDs.isEmpty ? "Off" : "\(model.triggerIDs.count) active",
+                    isExpanded: $expandTriggers
+                ) {
+                    AppTriggersSection(
+                        triggerIDs: model.triggerIDs,
+                        newBundleID: $newBundleID,
+                        runningApps: { model.runningApps() },
+                        onAdd: { model.addTrigger($0) },
+                        onRemove: { model.removeTrigger($0) }
+                    )
+                }
+
+                CollapsibleCard(
+                    title: "System Health",
+                    icon: "heart.text.square",
+                    summary: healthSummary,
+                    isExpanded: $expandHealth
+                ) {
+                    SystemHealthSection(smart: s.smart, battery: s.battery)
+                }
             }
-            Section("Fans", fans: s.fans)
-            temps(s)
-            Divider()
-            control
-            Divider()
-            triggers
-            Divider()
-            maintenance(s)
-            Divider()
-            HStack {
-                Toggle("Launch at login", isOn: Binding(
-                    get: { model.launchAtLogin }, set: { model.setLaunchAtLogin($0) }))
-                    .toggleStyle(.checkbox).font(.callout)
-                Spacer()
-                Button("Quit") {
+
+            PopoverFooterView(
+                launchAtLogin: Binding(
+                    get: { model.launchAtLogin },
+                    set: { model.setLaunchAtLogin($0) }
+                ),
+                launchAtLoginError: model.launchAtLoginError,
+                onQuit: {
                     model.stop()
                     NSApplication.shared.terminate(nil)
                 }
-                    .keyboardShortcut("q")
-            }
-            if let e = model.launchAtLoginError {
-                Text(e).font(.caption2).foregroundStyle(.red)
-            }
+            )
         }
-        .padding(14)
-        .frame(width: 340)
+        .padding(12)
+        .frame(width: 300)
+        .fixedSize(horizontal: false, vertical: true)
         .onAppear {
             model.start()
             model.refreshLaunchAtLogin()
         }
     }
+}
 
-    // MARK: Control
+// MARK: - Card Styling & Collapsible Container
 
-    private var helperUsable: Bool { model.helperStatus == .connected }
+private struct ThermaCardModifier: ViewModifier {
+    let padding: CGFloat
 
-    @ViewBuilder
-    private var control: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Fan control").font(.headline)
-            helperBanner
-            Picker("Profile", selection: Binding(
-                get: { model.selectedProfile }, set: { model.select($0) })
-            ) {
-                ForEach(ProfileID.allCases) { Text($0.title).tag($0) }
-            }
-            .pickerStyle(.segmented).labelsHidden()
-            .disabled(!helperUsable)
-
-            Text(modeDescription).font(.caption).foregroundStyle(.secondary)
-            if let n = model.note { Text(n).font(.caption2).foregroundStyle(.orange) }
-
-            HStack {
-                Text("Manual").font(.callout)
-                Slider(value: $manualPercent, in: 0...100, step: 5)
-                Text("\(Int(manualPercent))%").monospacedDigit().font(.callout).frame(width: 40, alignment: .trailing)
-            }
-            HStack {
-                Picker("Timer", selection: $timerMinutes) {
-                    Text("No timer").tag(0)
-                    Text("15 min").tag(15)
-                    Text("30 min").tag(30)
-                    Text("60 min").tag(60)
-                }
-                .labelsHidden().frame(width: 100)
-                Button("Set") { model.setManual(percent: manualPercent, minutes: timerMinutes == 0 ? nil : timerMinutes) }
-                Button("Max now") { model.maxNow(minutes: timerMinutes == 0 ? nil : timerMinutes) }
-                if model.hasActiveOverride {
-                    Button("Cancel") { model.cancelOverride() }
-                }
-            }
-            .disabled(!helperUsable)
-            if let e = model.overrideExpiry {
-                Text("Override ends \(e.formatted(date: .omitted, time: .shortened))")
-                    .font(.caption2).foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var helperBanner: some View {
-        switch model.helperStatus {
-        case .connected:
-            Label("Helper connected", systemImage: "checkmark.circle.fill")
-                .font(.caption).foregroundStyle(.green)
-        case .notInstalled:
-            Label("Helper not installed — run scripts/install-helper.sh", systemImage: "exclamationmark.triangle.fill")
-                .font(.caption).foregroundStyle(.orange)
-        case .unreachable(let m):
-            Label("Helper unreachable (\(m)) — control paused", systemImage: "exclamationmark.triangle.fill")
-                .font(.caption).foregroundStyle(.orange)
-        case .unknown:
-            Label("Connecting to helper…", systemImage: "ellipsis.circle")
-                .font(.caption).foregroundStyle(.secondary)
-        }
-    }
-
-    private var modeDescription: String {
-        switch model.effectiveMode {
-        case .override(let o): return o.isMaxNow ? "Manual: max speed" : "Manual: \(Int(o.fraction * 100))% of range"
-        case .profile(let id, .trigger): return "\(id.title) (app trigger)"
-        case .profile(let id, _): return "Profile: \(id.title)"
-        }
-    }
-
-    // MARK: Triggers
-
-    @ViewBuilder
-    private var triggers: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Performance when these apps run").font(.headline)
-            if model.triggerIDs.isEmpty {
-                Text("None").font(.caption).foregroundStyle(.secondary)
-            }
-            ForEach(model.triggerIDs, id: \.self) { id in
-                HStack {
-                    Text(id).font(.caption).lineLimit(1).truncationMode(.middle)
-                    Spacer()
-                    Button { model.removeTrigger(id) } label: { Image(systemName: "minus.circle") }
-                        .buttonStyle(.borderless)
-                }
-            }
-            HStack {
-                TextField("bundle id", text: $newBundleID).textFieldStyle(.roundedBorder).font(.caption)
-                    .onSubmit { model.addTrigger(newBundleID); newBundleID = "" }
-                Button("Add") { model.addTrigger(newBundleID); newBundleID = "" }
-                    .disabled(newBundleID.trimmingCharacters(in: .whitespaces).isEmpty)
-                Menu("Running…") {
-                    ForEach(model.runningApps(), id: \.bundleID) { app in
-                        Button(app.name) { model.addTrigger(app.bundleID) }
-                    }
-                }
-                .frame(width: 90)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func temps(_ s: SensorSnapshot) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("Temperatures").font(.headline)
-            ForEach(s.groups) { g in
-                HStack {
-                    Text(g.group.rawValue)
-                    Spacer()
-                    Text("avg \(ThermaFormat.temp(g.average))  max \(ThermaFormat.temp(g.maximum))")
-                        .monospacedDigit().foregroundStyle(.secondary)
-                }
-                .font(.callout)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func maintenance(_ s: SensorSnapshot) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("Maintenance").font(.headline)
-            row("Thermal state", s.thermalState)
-            if let m = s.smart, m.smartReadable {
-                row("SSD wear", "\(m.percentageUsed)% used")
-                row("SSD written", String(format: "%.1f TB", m.terabytesWritten))
-                row("SSD spare", "\(m.availableSparePercent)%")
-                if let t = m.temperatureCelsius { row("SSD temp", "\(t)°") }
-                row("Power-on", "\(m.powerOnHours) h")
-                row("Media errors", "\(m.mediaErrors)")
-            } else {
-                row("SSD SMART", "n/a")
-            }
-            if let b = s.battery {
-                if let h = b.healthPercent {
-                    row("Battery health", String(format: "%.0f%%", h))
-                } else if let mc = b.maxCapacity {
-                    row("Battery capacity", "\(mc)%")
-                }
-                if let c = b.cycleCount { row("Battery cycles", "\(c)") }
-                if let t = b.temperatureCelsius { row("Battery temp", String(format: "%.1f°", t)) }
-            }
-        }
-    }
-
-    private func row(_ k: String, _ v: String) -> some View {
-        HStack {
-            Text(k)
-            Spacer()
-            Text(v).monospacedDigit().foregroundStyle(.secondary)
-        }
-        .font(.callout)
+    func body(content: Content) -> some View {
+        content
+            .padding(padding)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(.primary.opacity(0.045))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(.primary.opacity(0.07), lineWidth: 0.5)
+            )
     }
 }
 
-struct Section: View {
-    let title: String
-    let fans: [FanStatus]
-    init(_ title: String, fans: [FanStatus]) {
-        self.title = title
-        self.fans = fans
+private extension View {
+    func thermaCard(padding: CGFloat = 10) -> some View {
+        modifier(ThermaCardModifier(padding: padding))
     }
+}
+
+private struct CollapsibleCard<Content: View>: View {
+    let title: String
+    let icon: String
+    let summary: String
+    @Binding var isExpanded: Bool
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.snappy(duration: 0.2)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: icon)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 14)
+                    Text(title)
+                        .font(.subheadline.weight(.medium))
+                    Spacer(minLength: 4)
+                    Text(summary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                Divider()
+                    .opacity(0.5)
+                    .padding(.vertical, 7)
+                content()
+            }
+        }
+        .thermaCard(padding: 9)
+    }
+}
+
+// MARK: - Header & Warnings
+
+private struct PopoverHeaderView: View {
+    let helperStatus: HelperStatus
+    let thermalState: String
+
+    private var statusDotColor: Color {
+        switch helperStatus {
+        case .connected: .green
+        case .notInstalled, .unreachable: .orange
+        case .unknown: .secondary
+        }
+    }
+
+    private var statusTooltip: String {
+        switch helperStatus {
+        case .connected: "Helper connected"
+        case .notInstalled: "Helper not installed — run scripts/install-helper.sh"
+        case .unreachable(let msg): "Helper unreachable (\(msg))"
+        case .unknown: "Connecting to helper…"
+        }
+    }
+
+    private var thermalForeground: AnyShapeStyle {
+        switch thermalState.lowercased() {
+        case "fair": AnyShapeStyle(.orange)
+        case "serious", "critical": AnyShapeStyle(.red)
+        default: AnyShapeStyle(.secondary)
+        }
+    }
+
+    private var thermalBackground: AnyShapeStyle {
+        switch thermalState.lowercased() {
+        case "fair": AnyShapeStyle(.orange.opacity(0.14))
+        case "serious", "critical": AnyShapeStyle(.red.opacity(0.16))
+        default: AnyShapeStyle(.primary.opacity(0.06))
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "fan")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Text("Therma")
+                .font(.headline)
+            Circle()
+                .fill(statusDotColor)
+                .frame(width: 7, height: 7)
+                .help(statusTooltip)
+            Spacer()
+            Text(thermalState.capitalized)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(thermalForeground)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(thermalBackground, in: Capsule())
+        }
+    }
+}
+
+private struct WarningBannerView: View {
+    let smcError: String?
+    let helperStatus: HelperStatus
+
+    private var warning: (text: String, isError: Bool)? {
+        if let e = smcError {
+            return ("SMC unavailable: \(e)", true)
+        }
+        switch helperStatus {
+        case .notInstalled:
+            return ("Helper not installed — run scripts/install-helper.sh", false)
+        case .unreachable(let msg):
+            return ("Helper unreachable (\(msg))", false)
+        case .connected, .unknown:
+            return nil
+        }
+    }
+
+    var body: some View {
+        if let w = warning {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                Text(w.text)
+                    .font(.caption2)
+                    .lineLimit(2)
+            }
+            .foregroundStyle(w.isError ? .red : .orange)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill((w.isError ? Color.red : Color.orange).opacity(0.12))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder((w.isError ? Color.red : Color.orange).opacity(0.25), lineWidth: 0.5)
+            )
+        }
+    }
+}
+
+// MARK: - Control Center Mode Tiles & Active Status Strip
+
+private extension ProfileID {
+    var shortLabel: String {
+        switch self {
+        case .auto: "Auto"
+        case .smart: "Smart"
+        case .performance: "Perf"
+        case .silent: "Silent"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .auto: "sparkles"
+        case .smart: "gauge.with.dots.needle.50percent"
+        case .performance: "flame.fill"
+        case .silent: "moon.fill"
+        }
+    }
+
+    var tileTint: Color {
+        switch self {
+        case .auto: .accentColor
+        case .smart: .blue
+        case .performance: .orange
+        case .silent: .indigo
+        }
+    }
+}
+
+private struct ModeTilesView: View {
+    let effectiveMode: EffectiveMode
+    let helperUsable: Bool
+    let onSelect: (ProfileID) -> Void
+
+    private func isSelected(_ profile: ProfileID) -> Bool {
+        if case .profile(let active, _) = effectiveMode {
+            return active == profile
+        }
+        return false
+    }
+
+    private func isTriggered(_ profile: ProfileID) -> Bool {
+        if case .profile(let active, .trigger) = effectiveMode {
+            return active == profile
+        }
+        return false
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            ForEach(ProfileID.allCases) { profile in
+                ModeTileButton(
+                    profile: profile,
+                    isSelected: isSelected(profile),
+                    isTriggered: isTriggered(profile),
+                    helperUsable: helperUsable,
+                    action: { onSelect(profile) }
+                )
+            }
+        }
+        .disabled(!helperUsable)
+        .opacity(helperUsable ? 1 : 0.45)
+    }
+}
+
+private struct ModeTileButton: View {
+    let profile: ProfileID
+    let isSelected: Bool
+    let isTriggered: Bool
+    let helperUsable: Bool
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    private var fillStyle: AnyShapeStyle {
+        if isSelected {
+            AnyShapeStyle(profile.tileTint.opacity(0.18))
+        } else {
+            AnyShapeStyle(.primary.opacity(isHovered && helperUsable ? 0.09 : 0.05))
+        }
+    }
+
+    private var borderStyle: AnyShapeStyle {
+        if isSelected {
+            AnyShapeStyle(profile.tileTint.opacity(0.45))
+        } else {
+            AnyShapeStyle(.primary.opacity(0.07))
+        }
+    }
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: profile.symbolName)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(
+                        isSelected ? AnyShapeStyle(profile.tileTint) : AnyShapeStyle(.secondary)
+                    )
+                Text(profile.shortLabel)
+                    .font(.caption2.weight(isSelected ? .semibold : .medium))
+                    .foregroundStyle(
+                        isSelected ? AnyShapeStyle(profile.tileTint) : AnyShapeStyle(.primary)
+                    )
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(fillStyle)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(borderStyle, lineWidth: isSelected ? 1 : 0.5)
+            )
+            .overlay(alignment: .topTrailing) {
+                if isTriggered {
+                    Image(systemName: "bolt.fill")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(profile.tileTint)
+                        .padding(4)
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help(profile.title)
+    }
+}
+
+private struct ActiveStatusStripView: View {
+    let effectiveMode: EffectiveMode
+    let overrideExpiry: Date?
+    let note: String?
+    let helperUsable: Bool
+    let onCancelOverride: () -> Void
+
+    private var visibleNote: String? {
+        guard let n = note, !n.isEmpty else { return nil }
+        if !helperUsable && n.localizedCaseInsensitiveContains("helper unreachable") {
+            return nil
+        }
+        return n
+    }
+
+    private var statusInfo: (icon: String, text: String, tint: Color, canCancel: Bool)? {
+        switch effectiveMode {
+        case .override(let o):
+            var text = o.isMaxNow ? "Manual Max" : "Manual \(Int((o.fraction * 100).rounded()))%"
+            if let exp = overrideExpiry {
+                text += " · until \(exp.formatted(date: .omitted, time: .shortened))"
+            }
+            return ("hand.raised.fill", text, .orange, true)
+        case .profile(let id, .trigger):
+            return ("bolt.fill", "\(id.shortLabel) · App trigger", .orange, false)
+        case .profile:
+            if let n = visibleNote {
+                return ("info.circle.fill", n, .orange, false)
+            }
+            return nil
+        }
+    }
+
+    var body: some View {
+        if let info = statusInfo {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Image(systemName: info.icon)
+                        .font(.caption2)
+                        .foregroundStyle(info.tint)
+                    Text(info.text)
+                        .font(.caption)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    if info.canCancel {
+                        Button(action: onCancelOverride) {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Cancel manual override")
+                    }
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(info.tint.opacity(0.11))
+                )
+
+                if info.canCancel, let n = visibleNote {
+                    Text(n)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 4)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Compact Telemetry Card
+
+private struct TelemetryCardView: View {
+    let fans: [FanStatus]
+    let cpuMax: Double?
+    let gpuMax: Double?
+    let ssdMax: Double?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if fans.isEmpty {
+                Text("No fans reported")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                VStack(spacing: 6) {
+                    ForEach(fans) { fan in
+                        FanRowView(fan: fan)
+                    }
+                }
+            }
+
+            Divider()
+                .opacity(0.5)
+
+            HStack(spacing: 6) {
+                TempChipView(label: "CPU", value: cpuMax)
+                TempChipView(label: "GPU", value: gpuMax)
+                TempChipView(label: "SSD", value: ssdMax)
+            }
+        }
+        .thermaCard()
+    }
+}
+
+private struct FanRowView: View {
+    let fan: FanStatus
+
+    private var fraction: Double {
+        ThermaFormat.fanFraction(actual: fan.actualRPM, min: fan.minRPM, max: fan.maxRPM)
+    }
+
+    private var tooltip: String {
+        let base = "Min \(ThermaFormat.rpm(fan.minRPM)) · Max \(ThermaFormat.rpm(fan.maxRPM))"
+        if let target = fan.targetRPM {
+            return "\(base) · Target \(ThermaFormat.rpm(target)) RPM"
+        }
+        return "\(base) RPM"
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 4) {
+                Text("Fan \(fan.index + 1)")
+                    .font(.caption.weight(.medium))
+                if fan.mode == .forced {
+                    Text("forced")
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(.orange.opacity(0.15), in: Capsule())
+                }
+            }
+            .fixedSize()
+
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(.primary.opacity(0.09))
+                    Capsule()
+                        .fill(fraction >= 0.85 ? Color.orange : Color.accentColor)
+                        .frame(width: max(0, geo.size.width * fraction))
+                        .animation(.snappy(duration: 0.25), value: fraction)
+                }
+            }
+            .frame(height: 4)
+
+            Text("\(Int(fan.actualRPM.rounded()).formatted(.number)) RPM")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(minWidth: 62, alignment: .trailing)
+        }
+        .help(tooltip)
+    }
+}
+
+private struct TempChipView: View {
+    let label: String
+    let value: Double?
+
+    private var tempStyle: AnyShapeStyle {
+        guard let v = value else { return AnyShapeStyle(.secondary) }
+        if v >= 92 { return AnyShapeStyle(.red) }
+        if v >= 80 { return AnyShapeStyle(.orange) }
+        return AnyShapeStyle(.primary)
+    }
+
+    var body: some View {
+        VStack(spacing: 2) {
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text(value.map(ThermaFormat.temp) ?? "—")
+                .font(.callout.weight(.medium).monospacedDigit())
+                .foregroundStyle(tempStyle)
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
+// MARK: - Collapsible Sections
+
+private struct ManualControlSection: View {
+    @Binding var manualPercent: Double
+    @Binding var timerMinutes: Int
+    let helperUsable: Bool
+    let hasActiveOverride: Bool
+    let onApply: () -> Void
+    let onMax: () -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Slider(value: $manualPercent, in: 0...100, step: 5)
+                Text("\(Int(manualPercent))%")
+                    .font(.caption.weight(.medium).monospacedDigit())
+                    .frame(width: 34, alignment: .trailing)
+            }
+
+            Picker("Timer", selection: $timerMinutes) {
+                Text("∞").tag(0)
+                Text("15m").tag(15)
+                Text("30m").tag(30)
+                Text("60m").tag(60)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+
+            HStack(spacing: 6) {
+                Button("Apply", action: onApply)
+                    .buttonStyle(.borderedProminent)
+                Button("Max", action: onMax)
+                    .buttonStyle(.bordered)
+                Spacer()
+                if hasActiveOverride {
+                    Button("Cancel", action: onCancel)
+                        .buttonStyle(.bordered)
+                }
+            }
+            .controlSize(.small)
+        }
+        .disabled(!helperUsable)
+        .opacity(helperUsable ? 1 : 0.5)
+    }
+}
+
+private struct AllSensorsSection: View {
+    let groups: [SensorGroup]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if groups.isEmpty {
+                Text("No sensor readings")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(groups) { g in
+                    HStack {
+                        Text(g.group.rawValue)
+                            .font(.caption)
+                        Spacer()
+                        Text("avg \(ThermaFormat.temp(g.average))  max \(ThermaFormat.temp(g.maximum))")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct AppTriggersSection: View {
+    let triggerIDs: [String]
+    @Binding var newBundleID: String
+    let runningApps: () -> [(name: String, bundleID: String)]
+    let onAdd: (String) -> Void
+    let onRemove: (String) -> Void
+
+    private func displayName(for bundleID: String) -> String {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
+            return bundleID
+        }
+        let name = FileManager.default.displayName(atPath: url.path)
+        return name.isEmpty ? bundleID : name
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(title).font(.headline)
-            if fans.isEmpty { Text("No fans reported").font(.callout).foregroundStyle(.secondary) }
-            ForEach(fans) { f in
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack {
-                        Text("Fan \(f.index + 1)")
-                        Text(f.mode.rawValue)
-                            .font(.caption2)
-                            .padding(.horizontal, 4)
-                            .background(.quaternary, in: Capsule())
+            if triggerIDs.isEmpty {
+                Text("Switches to Perf when selected apps run")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(triggerIDs, id: \.self) { id in
+                    HStack(spacing: 6) {
+                        Text(displayName(for: id))
+                            .font(.caption)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(id)
                         Spacer()
-                        Text("\(ThermaFormat.rpm(f.actualRPM)) RPM").monospacedDigit()
+                        Button {
+                            onRemove(id)
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Remove \(id)")
                     }
-                    .font(.callout)
-                    ProgressView(
-                        value: ThermaFormat.fanFraction(
-                            actual: f.actualRPM, min: f.minRPM, max: f.maxRPM))
-                    Text(
-                        "min \(ThermaFormat.rpm(f.minRPM)) · max \(ThermaFormat.rpm(f.maxRPM))"
-                            + (f.targetRPM.map { " · target \(ThermaFormat.rpm($0))" } ?? "")
-                    )
-                    .font(.caption2).foregroundStyle(.secondary)
                 }
+            }
+
+            HStack(spacing: 5) {
+                TextField("Bundle ID", text: $newBundleID)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+                    .onSubmit {
+                        onAdd(newBundleID)
+                        newBundleID = ""
+                    }
+                Button {
+                    onAdd(newBundleID)
+                    newBundleID = ""
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .controlSize(.small)
+                .disabled(newBundleID.trimmingCharacters(in: .whitespaces).isEmpty)
+
+                Menu("Running…") {
+                    let apps = runningApps()
+                    if apps.isEmpty {
+                        Text("No other apps")
+                    } else {
+                        ForEach(apps, id: \.bundleID) { app in
+                            Button(app.name) { onAdd(app.bundleID) }
+                        }
+                    }
+                }
+                .controlSize(.small)
+                .fixedSize()
+            }
+        }
+    }
+}
+
+private struct SystemHealthSection: View {
+    let smart: NVMeSMARTInfo?
+    let battery: BatteryInfo?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let m = smart, m.smartReadable {
+                HealthRow(label: "SSD wear", value: "\(m.percentageUsed)% used")
+                HealthRow(label: "SSD written", value: String(format: "%.1f TB", m.terabytesWritten))
+                HealthRow(label: "SSD spare", value: "\(m.availableSparePercent)%")
+                if let t = m.temperatureCelsius {
+                    HealthRow(label: "SSD temp", value: "\(t)°")
+                }
+                HealthRow(label: "Power-on", value: "\(m.powerOnHours) h")
+                HealthRow(label: "Media errors", value: "\(m.mediaErrors)")
+            } else {
+                HealthRow(label: "SSD SMART", value: "n/a")
+            }
+
+            if let b = battery {
+                Divider().opacity(0.4).padding(.vertical, 2)
+                if let h = b.healthPercent {
+                    HealthRow(label: "Battery health", value: String(format: "%.0f%%", h))
+                } else if let mc = b.maxCapacity {
+                    HealthRow(label: "Battery capacity", value: "\(mc)%")
+                }
+                if let c = b.cycleCount {
+                    HealthRow(label: "Battery cycles", value: "\(c)")
+                }
+                if let t = b.temperatureCelsius {
+                    HealthRow(label: "Battery temp", value: String(format: "%.1f°", t))
+                }
+            }
+        }
+    }
+}
+
+private struct HealthRow: View {
+    let label: String
+    let value: String
+
+    var body: some View {
+        HStack {
+            Text(label)
+                .font(.caption)
+            Spacer()
+            Text(value)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+// MARK: - Footer
+
+private struct PopoverFooterView: View {
+    @Binding var launchAtLogin: Bool
+    let launchAtLoginError: String?
+    let onQuit: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Toggle("Launch at login", isOn: $launchAtLogin)
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .font(.caption)
+                Spacer()
+                Button("Quit", action: onQuit)
+                    .keyboardShortcut("q")
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .font(.caption)
+            }
+            if let e = launchAtLoginError {
+                Text(e)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
             }
         }
     }
