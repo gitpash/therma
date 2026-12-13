@@ -21,13 +21,21 @@ final class ThermaModel {
     var isHelperBusy = false
     var helperActionMessage: String?
     var availableUpdate: ReleaseInfo?
+    var isCheckingUpdates = false
+    var updateCheckMessage: String?
+    var dismissedUpdateTag: String?
+    var installPhase: UpdateInstallPhase?
+    var installError: String?
+    let canReplaceInPlace: Bool
     var checkForUpdates: Bool {
         didSet {
             updateChecker.isEnabled = checkForUpdates
             if checkForUpdates {
                 checkForUpdatesIfDue()
-            } else {
+            } else if installPhase == nil {
                 availableUpdate = nil
+                updateCheckMessage = nil
+                installError = nil
             }
         }
     }
@@ -39,6 +47,7 @@ final class ThermaModel {
     private let updateChecker = UpdateChecker()
     private var task: Task<Void, Never>?
     private var updateTask: Task<Void, Never>?
+    private var lastPeriodicUpdateCheck: TimeInterval = 0
     private var activity: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
 
@@ -48,6 +57,11 @@ final class ThermaModel {
         selectedProfile = settings.profile
         triggerIDs = settings.triggerBundleIDs
         checkForUpdates = updateChecker.isEnabled
+        if case .success = UpdateInstaller.validateInstallTarget(bundleURL: Bundle.main.bundleURL) {
+            canReplaceInPlace = true
+        } else {
+            canReplaceInPlace = false
+        }
         refreshLaunchAtLogin()
     }
 
@@ -115,6 +129,7 @@ final class ThermaModel {
                 try? await Task.sleep(for: .seconds(2))
             }
         }
+        lastPeriodicUpdateCheck = MonotonicClock.now()
         checkForUpdatesIfDue()
     }
 
@@ -143,6 +158,11 @@ final class ThermaModel {
         }
         let limits = validLimits ? snap.fans.map { FanLimits(min: $0.minRPM, max: $0.maxRPM) } : []
         let now = MonotonicClock.now()
+
+        if checkForUpdates, now - lastPeriodicUpdateCheck >= 3600 {
+            lastPeriodicUpdateCheck = now
+            checkForUpdatesIfDue()
+        }
 
         // Probe the helper first so a missing/dead helper is surfaced without issuing commands.
         let probe = await helper.send(.ping)
@@ -296,16 +316,96 @@ final class ThermaModel {
     }
 
     func checkForUpdatesIfDue() {
-        guard checkForUpdates, updateTask == nil else { return }
+        guard checkForUpdates, updateTask == nil, installPhase == nil else { return }
         let checker = updateChecker
         updateTask = Task { [weak self] in
-            let result = await checker.checkIfDue()
+            let result = await checker.checkIfDue(force: false)
             guard let self else { return }
             self.updateTask = nil
-            if case .available(let release) = result {
+            switch result {
+            case .available(let release):
                 self.availableUpdate = release
+            case .upToDate:
+                self.availableUpdate = nil
+            case .skipped, .failed:
+                break
             }
         }
+    }
+
+    func checkForUpdatesNow() {
+        guard !isCheckingUpdates, installPhase == nil else { return }
+        updateTask?.cancel()
+        dismissedUpdateTag = nil
+        installError = nil
+        updateCheckMessage = nil
+        isCheckingUpdates = true
+        let checker = updateChecker
+        updateTask = Task { [weak self] in
+            let result = await checker.checkIfDue(force: true)
+            guard let self else { return }
+            self.isCheckingUpdates = false
+            self.updateTask = nil
+            switch result {
+            case .available(let release):
+                self.availableUpdate = release
+                self.updateCheckMessage = "\(release.tag) available"
+            case .upToDate:
+                self.availableUpdate = nil
+                self.updateCheckMessage = "Up to date"
+            case .skipped(let reason):
+                self.updateCheckMessage = reason.prefix(1).uppercased() + reason.dropFirst()
+            case .failed(let reason):
+                self.updateCheckMessage = Self.shortUpdateError(reason)
+            }
+        }
+    }
+
+    func dismissUpdateBanner() {
+        dismissedUpdateTag = availableUpdate?.tag
+    }
+
+    func installAvailableUpdate() {
+        guard let release = availableUpdate, installPhase == nil else { return }
+        dismissedUpdateTag = nil
+        guard canReplaceInPlace else {
+            NSWorkspace.shared.open(release.pageURL)
+            return
+        }
+        installError = nil
+        installPhase = .downloading
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let staged = try await UpdateInstaller.downloadAndStage(release: release) { [weak self] phase in
+                    Task { @MainActor [weak self] in
+                        self?.installPhase = phase
+                    }
+                }
+                try UpdateInstaller.launchReplacementScript(
+                    staged: staged,
+                    destinationAppURL: Bundle.main.bundleURL
+                )
+                self.stop()
+                NSApplication.shared.terminate(nil)
+            } catch {
+                self.installPhase = nil
+                self.installError = error.localizedDescription
+            }
+        }
+    }
+
+    private static func shortUpdateError(_ raw: String) -> String {
+        if raw.hasPrefix("HTTP ") { return "Check failed (\(raw))" }
+        if raw.localizedCaseInsensitiveContains("not connected")
+            || raw.localizedCaseInsensitiveContains("offline")
+        {
+            return "Check failed (offline)"
+        }
+        if raw.localizedCaseInsensitiveContains("timed out") {
+            return "Check timed out"
+        }
+        return "Check failed"
     }
 }
 
@@ -347,6 +447,11 @@ struct MenuLabel: View {
             Image(systemName: isForced ? "fan.fill" : "fan")
             Text(title)
                 .monospacedDigit()
+            if model.availableUpdate != nil {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.caption2)
+                    .foregroundStyle(Color.accentColor)
+            }
         }
         .task { model.start() }
     }
@@ -416,6 +521,20 @@ struct PopoverView: View {
                 helperActionMessage: model.helperActionMessage,
                 onInstallHelper: { model.runHelperAction(.install) }
             )
+
+            if let update = model.availableUpdate,
+               model.dismissedUpdateTag != update.tag || model.installPhase != nil
+            {
+                UpdateBannerView(
+                    release: update,
+                    canReplaceInPlace: model.canReplaceInPlace,
+                    installPhase: model.installPhase,
+                    installError: model.installError,
+                    onInstall: { model.installAvailableUpdate() },
+                    onOpenRelease: { url in NSWorkspace.shared.open(url) },
+                    onDismiss: { model.dismissUpdateBanner() }
+                )
+            }
 
             ModeTilesView(
                 effectiveMode: model.effectiveMode,
@@ -501,6 +620,12 @@ struct PopoverView: View {
                         helperVersion: model.helperVersion,
                         isHelperBusy: model.isHelperBusy,
                         checkForUpdates: $model.checkForUpdates,
+                        isCheckingUpdates: model.isCheckingUpdates,
+                        updateCheckMessage: model.updateCheckMessage,
+                        availableUpdate: model.availableUpdate,
+                        isInstallingUpdate: model.installPhase != nil,
+                        onCheckForUpdatesNow: { model.checkForUpdatesNow() },
+                        onInstallUpdate: { model.installAvailableUpdate() },
                         onInstallHelper: { model.runHelperAction(.install) },
                         onUninstallHelper: { model.runHelperAction(.uninstall) }
                     )
@@ -740,12 +865,99 @@ private struct WarningBannerView: View {
     }
 }
 
+private struct UpdateBannerView: View {
+    let release: ReleaseInfo
+    let canReplaceInPlace: Bool
+    let installPhase: UpdateInstallPhase?
+    let installError: String?
+    let onInstall: () -> Void
+    let onOpenRelease: (URL) -> Void
+    let onDismiss: () -> Void
+
+    private var phaseLabel: String {
+        switch installPhase {
+        case .downloading: "Downloading…"
+        case .verifying: "Verifying SHA-256…"
+        case .extracting: "Installing…"
+        case nil: ""
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(Color.accentColor)
+                Text("Therma \(release.tag) available")
+                    .font(.caption.weight(.medium))
+                Spacer(minLength: 4)
+                if installPhase == nil {
+                    Button(action: onDismiss) {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Dismiss for this session")
+                }
+            }
+
+            if installPhase != nil {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text(phaseLabel)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                HStack(spacing: 6) {
+                    Button(canReplaceInPlace ? "Update & Relaunch" : "Download…", action: onInstall)
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                    Button("Release Notes") {
+                        onOpenRelease(release.pageURL)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+
+            if let err = installError, !err.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(err)
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                        .lineLimit(3)
+                    Button("Open Release…") {
+                        onOpenRelease(release.pageURL)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.accentColor.opacity(0.10))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.accentColor.opacity(0.25), lineWidth: 0.5)
+        )
+    }
+}
+
 // MARK: - Control Center Mode Tiles & Active Status Strip
 
 private extension ProfileID {
     var shortLabel: String {
         switch self {
-        case .auto: "Auto"
+        case .auto: "System"
         case .smart: "Smart"
         case .performance: "Perf"
         case .silent: "Silent"
@@ -754,10 +966,19 @@ private extension ProfileID {
 
     var symbolName: String {
         switch self {
-        case .auto: "sparkles"
+        case .auto: "laptopcomputer"
         case .smart: "gauge.with.dots.needle.50percent"
         case .performance: "flame.fill"
         case .silent: "moon.fill"
+        }
+    }
+
+    var helpText: String {
+        switch self {
+        case .auto: "System default — hand fan control back to macOS (Apple's built-in curve)"
+        case .smart: "Recommended — silent below 60 °C, ramps smoothly to max at 92 °C"
+        case .performance: "Proactive cooling from 52 °C, max at 88 °C (heavy load or gaming)"
+        case .silent: "Quiet cap (~20%) above 68 °C; safety override to 100% at 95 °C"
         }
     }
 
@@ -868,7 +1089,7 @@ private struct ModeTileButton: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
-        .help(profile.title)
+        .help(profile.helpText)
     }
 }
 
@@ -1217,6 +1438,12 @@ private struct SystemHealthSection: View {
     let helperVersion: String?
     let isHelperBusy: Bool
     @Binding var checkForUpdates: Bool
+    let isCheckingUpdates: Bool
+    let updateCheckMessage: String?
+    let availableUpdate: ReleaseInfo?
+    let isInstallingUpdate: Bool
+    let onCheckForUpdatesNow: () -> Void
+    let onInstallUpdate: () -> Void
     let onInstallHelper: () -> Void
     let onUninstallHelper: () -> Void
 
@@ -1283,11 +1510,44 @@ private struct SystemHealthSection: View {
             .disabled(isHelperBusy)
             .padding(.top, 2)
 
-            Toggle("Check for updates", isOn: $checkForUpdates)
-                .toggleStyle(.switch)
-                .controlSize(.mini)
-                .font(.caption)
-                .padding(.top, 2)
+            HStack(spacing: 6) {
+                Toggle("Check for updates", isOn: $checkForUpdates)
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .font(.caption)
+                Spacer(minLength: 4)
+                Button(isCheckingUpdates ? "Checking…" : "Check now", action: onCheckForUpdatesNow)
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .disabled(isCheckingUpdates || isInstallingUpdate)
+            }
+            .padding(.top, 2)
+
+            if updateCheckMessage != nil || availableUpdate != nil {
+                HStack(spacing: 6) {
+                    if let msg = updateCheckMessage {
+                        Text(msg)
+                            .font(.caption2)
+                            .foregroundStyle(
+                                availableUpdate != nil
+                                    ? AnyShapeStyle(Color.accentColor)
+                                    : AnyShapeStyle(.secondary)
+                            )
+                            .lineLimit(2)
+                    } else if let rel = availableUpdate {
+                        Text("\(rel.tag) available")
+                            .font(.caption2)
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    Spacer(minLength: 4)
+                    if availableUpdate != nil {
+                        Button("Update…", action: onInstallUpdate)
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .disabled(isInstallingUpdate)
+                    }
+                }
+            }
         }
     }
 }

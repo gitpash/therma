@@ -91,7 +91,7 @@ public struct URLSessionUpdateTransport: UpdateTransport {
     }
 }
 
-/// Notify-only update check against the GitHub Releases API. Never downloads anything.
+/// Checks the GitHub Releases API for newer versions.
 public final class UpdateChecker: @unchecked Sendable {
     public static let endpoint = URL(string: "https://api.github.com/repos/gitpash/therma/releases/latest")!
     public static let enabledKey = "therma.updateCheck.enabled"
@@ -142,8 +142,8 @@ public final class UpdateChecker: @unchecked Sendable {
         return ReleaseInfo(tag: p.tag_name, version: v, pageURL: page, assets: assets)
     }
 
-    /// Only https URLs on github.com hosts are ever surfaced to the UI.
-    static func safeGitHubURL(_ s: String) -> URL? {
+    /// Only https URLs on github.com hosts are ever surfaced to the UI or downloaded.
+    public static func safeGitHubURL(_ s: String) -> URL? {
         guard let u = URL(string: s), u.scheme == "https", let h = u.host?.lowercased(),
             h == "github.com" || h.hasSuffix(".github.com") || h.hasSuffix(".githubusercontent.com")
         else { return nil }

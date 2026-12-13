@@ -14,14 +14,16 @@ _No screenshots yet. They will live in `docs/images/`._
 ## Features
 
 - Menu-bar popover: fan RPMs, SoC/battery/chassis temperatures, thermal pressure state.
-- Profiles: **Auto** (hand control back to macOS), **Smart**, **Performance**, **Silent**. Temperature-driven curves with hysteresis and EMA smoothing, rate-limited ramps.
+- Profiles: **System** (hand control back to macOS), **Smart** (recommended), **Performance**, **Silent**. Temperature-driven curves with hysteresis and EMA smoothing, rate-limited ramps.
 - Manual override: fixed percentage or "Max now", optional timer.
 - App triggers: switch to Performance while chosen apps (by bundle id) are running.
 - Launch at login.
 - Maintenance monitor: SSD SMART wear (NVMe), battery health and cycles, system thermal state.
 - Read-only CLI `therma-probe` for inspecting SMC keys, sensors, battery and SSD without any write path.
 
-Part of the v0.1 release work (see [CHANGELOG](CHANGELOG.md)): `therma-probe --report`, `thermad --self-test`, the in-app "Install helper…" flow, and a notify-only update checker (GitHub Releases).
+- In-app updates: periodic GitHub Releases check, manual **Check now**, and 1-click **Update & Relaunch** with SHA-256 verification.
+
+Part of the v0.1 release work (see [CHANGELOG](CHANGELOG.md)): `therma-probe --report`, `thermad --self-test`, and the in-app "Install helper…" flow.
 
 ## How it works
 
@@ -74,6 +76,10 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 Without the helper the app is a read-only monitor.
 
+### Updating
+
+Therma checks GitHub Releases automatically (once every 24 hours, opt-out in **System Health**) and also provides a manual **Check now** button. When a newer release is available, click **Update & Relaunch** in the popover banner: Therma downloads the release archive and `SHA256SUMS.txt` over HTTPS, verifies the SHA-256 digest and `CFBundleIdentifier`, swaps the app bundle in place (with rollback on failure), and relaunches. Because builds are ad-hoc signed and not Apple-notarized, the trust model is HTTPS from GitHub Releases plus SHA-256 verification against `SHA256SUMS.txt`. If in-place replacement isn't possible (e.g. App Translocation or a read-only folder), Therma falls back to opening the release page.
+
 ### Uninstall
 
 ```bash
@@ -95,7 +101,15 @@ scripts/build-app.sh        # -> build/Therma.app and a zip
 
 ## Usage
 
-- Pick a profile in the popover. **Auto** leaves fans entirely to macOS.
+- Pick a profile in the popover. **System** (the default on first launch) hands fan control back to macOS; pick **Smart** for recommended everyday Therma control.
+
+| Profile | Trigger / curve | Behavior | When to use |
+| --- | --- | --- | --- |
+| **System** | macOS built-in | Hands fan control back to macOS (default on first launch) | Stock Apple curve, or when using Therma as a monitor only |
+| **Smart (Recommended)** | 60 °C → 92 °C (max) | Silent below 60 °C, ramps smoothly to 100% at 92 °C | Recommended everyday Therma profile |
+| **Performance** | 52 °C → 88 °C (max) | Proactive cooling from 52 °C, reaches 100% at 88 °C | Heavy sustained load, builds, or gaming (also used by App Triggers) |
+| **Silent** | 68 °C → 82 °C (20% cap) | Quiet cap (~20%) above 68 °C; safety override to 100% at ≥ 95 °C | Quiet environments where low fan noise matters most |
+
 - **Manual:** set a percentage or "Max now", optionally with a timer; the override beats profiles and triggers. Fixed percentages have a temperature safety ceiling, and with no sensors available Therma goes back to auto.
 - **Triggers:** add an app's bundle id (e.g. `com.apple.TextEdit`); while it runs you get Performance. Choosing a profile manually wins until the trigger app quits.
 - Settings are stored in `~/Library/Application Support/Therma/settings.json`.

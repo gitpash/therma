@@ -4,7 +4,15 @@ All notable changes are documented here. Format: [Keep a Changelog](https://keep
 
 ## [Unreleased]
 
+### Added
+- In-app updater (`UpdateInstaller`): 1-click **Update & Relaunch** from the popover banner with HTTPS download from GitHub Releases, SHA-256 verification against `SHA256SUMS.txt`, `CFBundleIdentifier` validation, atomic bundle swap with rollback, and safe fallback to the release page when in-place replacement is unavailable.
+- Manual **Check now** button and inline status/update action in **System Health**, plus periodic background update checks during long-running sessions.
+- Prominent dismissible top update banner in the popover and a subtle menu-bar update indicator badge when a newer release is available.
+
 ## [0.1.1] - 2026-12-13
+
+### Changed
+- Renamed the `Auto` profile tile to `System` (`laptopcomputer` icon) to distinguish macOS default fan control from Therma's `Smart` profile, added hover tooltips on profile tiles, and added a profile comparison table to `README.md`.
 
 ### Fixed
 - Set SO_NOSIGPIPE on Unix domain sockets in HelperServer, ThermaHelperClient, and raw socket tests to prevent SIGPIPE crashes on peer disconnects.
