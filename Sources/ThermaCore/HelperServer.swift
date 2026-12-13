@@ -15,6 +15,11 @@ public enum HelperServerError: Error, CustomStringConvertible, Sendable {
     }
 }
 
+private func setNoSigPipe(_ fd: Int32) {
+    var one: Int32 = 1
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+}
+
 /// Decides whether a connecting peer (by effective uid, from `getpeereid`) may use the helper.
 public typealias PeerCheck = @Sendable (_ uid: uid_t) -> Bool
 
@@ -171,6 +176,7 @@ public final class HelperServer: @unchecked Sendable {
             if (pfd.revents & Int16(POLLERR | POLLNVAL)) != 0 { break }
             let c = accept(fd, nil, nil)
             guard c >= 0 else { continue }
+            setNoSigPipe(c)
             var peerUID: uid_t = 0
             var peerGID: gid_t = 0
             guard getpeereid(c, &peerUID, &peerGID) == 0, peerCheck(peerUID) else {
@@ -178,8 +184,6 @@ public final class HelperServer: @unchecked Sendable {
                 close(c)
                 continue
             }
-            var one: Int32 = 1
-            setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
             var sndTimeout = timeval(tv_sec: 2, tv_usec: 0)
             setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &sndTimeout, socklen_t(MemoryLayout<timeval>.size))
 
@@ -385,8 +389,7 @@ public final class ThermaHelperClient: @unchecked Sendable {
         }
         let s = socket(AF_UNIX, SOCK_STREAM, 0)
         guard s >= 0 else { return .failure(.unreachable("socket: \(String(cString: strerror(errno)))")) }
-        var one: Int32 = 1
-        setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        setNoSigPipe(s)
         var tv = timeval(tv_sec: Int(timeout), tv_usec: Int32((timeout - floor(timeout)) * 1_000_000))
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))

@@ -43,7 +43,10 @@ import Testing
 
     func rawRoundTrip(path: String, lines: [String]) -> [String] {
         let s = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard s >= 0 else { return ["socket failed"] }
         defer { close(s) }
+        var one: Int32 = 1
+        setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let bytes = Array(path.utf8)
